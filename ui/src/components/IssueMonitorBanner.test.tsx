@@ -3,6 +3,7 @@
 import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME, type Issue, type IssueWorkProduct } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -447,5 +448,32 @@ describe("IssueMonitorBanner / IssueMonitorComposerStrip rendering", () => {
     expect(container.textContent).toBe("");
     expect(vi.getTimerCount()).toBe(0);
     flushSync(() => root.unmount());
+  });
+});
+
+describe("composer strip wording for a pool wait", () => {
+  function waitingIssue(scheduledRetryReason: string) {
+    return {
+      id: "issue-1",
+      status: "todo",
+      scheduledRetry: {
+        status: "scheduled_retry",
+        scheduledRetryAt: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+        scheduledRetryAttempt: 1,
+        scheduledRetryReason,
+      },
+    } as unknown as Issue;
+  }
+
+  it("tells a user that a reply rechecks usage, not that it starts work outright", () => {
+    const markup = renderToStaticMarkup(<IssueMonitorComposerStrip issue={waitingIssue("ai_connection_pool_wait")} />);
+    expect(markup).toContain("Pool exhausted");
+    expect(markup).toContain("Sending a reply checks usage again now.");
+    expect(markup).not.toContain("wakes the agent now");
+  });
+
+  it("keeps the wake-now promise for an ordinary scheduled retry", () => {
+    const markup = renderToStaticMarkup(<IssueMonitorComposerStrip issue={waitingIssue("transient_failure")} />);
+    expect(markup).toContain("Sending a reply wakes the agent now");
   });
 });
