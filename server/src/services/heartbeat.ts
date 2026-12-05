@@ -21,6 +21,7 @@ import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
+import { createPoolFailover } from "./heartbeat/pool-failover.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
 import { nativeRunProjectionWork } from "./native-runtime/native-run-projection-work.js";
@@ -1930,6 +1931,9 @@ export function heartbeatService(
     nativeSessionResumeDispatchTimers.set(runId, timer);
   }
 
+  const poolFailover = createPoolFailover(db, {
+    pluginWorkerManager: options.pluginWorkerManager, scheduleBoundedRetryForRun, appendRunEvent,
+  });
   const runCompletion = createHeartbeatRunCompletion(db, {
     getRun,
     getAgent,
@@ -1951,7 +1955,8 @@ export function heartbeatService(
     handleRunLivenessContinuation,
     handleSuccessfulRunHandoff,
     updateRuntimeState,
-    scheduleBoundedRetryForRun,
+    // A usage limit on a failover pool continues on another account, not at the reset.
+    scheduleBoundedRetryForRun: poolFailover.scheduleRetryForRun,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     timerClaimWasFirstHeartbeat,
     releaseIssueExecutionAndPromote,
@@ -2830,6 +2835,7 @@ export function heartbeatService(
             existingGrantId: typeof savedIdentity === "string" ? savedIdentity.split(":")[0] : undefined,
             requireExisting: Boolean(taskSession?.sessionDisplayId) && !shouldResetTaskSessionForWake(context),
             persisted: routerHasPersistedInput ? context.aiRouterSelection as AiConnectionRouterSelection | undefined : undefined,
+            runId: run.id, issueId: readNonEmptyString(context.issueId),
           });
           aiBinding = selection.binding;
           // Provider-specific fields from the configured harness must not leak into the selected member.
@@ -2839,6 +2845,15 @@ export function heartbeatService(
           context.aiRouterSelection = selection;
           await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: context.aiRouterTaskKey, aiRouterSelection: selection })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "Using task-pinned pool account", payload: { poolId: selection.poolId, memberId: selection.memberId, provider: aiBinding.provider, model: config.model, notes: selection.notes } });
+          if (selection.transition) {
+            // The account changed, so this run starts a fresh session with the task handoff.
+            await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
+              message: selection.transition.kind === "failback"
+                ? "Provider usage limit reset; the task returned to its first pool account"
+                : "Provider usage limit reached; the task continues on another pool account",
+              payload: { poolId: selection.poolId, ...selection.transition, provider: aiBinding.provider, model: config.model,
+                ...(selection.failover ? { resetAt: selection.failover.resetAt, resetReported: selection.failover.resetReported, sourceRunId: selection.failover.sourceRunId } : {}) } });
+          }
         } catch (error) {
           if (error instanceof AiConnectionPoolExhausted && !routerHasPersistedInput) {
             const now = new Date();
@@ -4817,6 +4832,7 @@ export function heartbeatService(
         resume: (companyId, requestId) => runControl.resumeTaskRetry(companyId, requestId),
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
         prepareChatRetry,
+        poolFailover: run => poolFailover.outlookForRun(run),
       }, () => canRun() && readTaskDrain(new Date()) === null),
     registerIssueStateRecoveryWork: (coordinator: Parameters<typeof registerIssueRecoveryWork>[1], canRun: () => boolean,
       options?: Parameters<typeof registerIssueRecoveryWork>[4]) =>

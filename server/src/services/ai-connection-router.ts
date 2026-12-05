@@ -2,7 +2,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
-import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
+import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterFailover, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
 import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
 import { models as grokModels, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
@@ -12,6 +12,7 @@ import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict, unprocessable } from "../errors.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { resolvePaperclipRunnerProviderProfile, resolvePaperclipRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
+import { agentHasProviderLimitEvidence, agentProviderLimitCooldown } from "./native-runtime/native-startup-retry.js";
 
 const usageCache = new Map<string, { expires: number; value: AiConnectionUsage }>();
 const usageInFlight = new Map<string, Promise<AiConnectionUsage | undefined>>();
@@ -19,6 +20,7 @@ const routedRuntimeKeys = new Set(["provider", "acpxAgent", "model", "modelReaso
 export function applyAiConnectionRouterTaskSettings(config: Record<string, unknown>, selection: AiConnectionRouterSelection) {
   return { ...Object.fromEntries(Object.entries(config).filter(([key]) => !routedRuntimeKeys.has(key))), ...selection.runtimeConfig };
 }
+type MemberLimit = { resetAt: Date; resetReported: boolean; sourceRunId: string | null };
 export class AiConnectionPoolExhausted extends Error {
   readonly code = "ai_connection_pool_exhausted";
   constructor(readonly retryAt: string, readonly poolId: string) { super("All eligible pool accounts are over their usage limit. Waiting for usage to reset."); }
@@ -148,7 +150,7 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         await tx.insert(aiConnectionRouterCursors).values({ poolId: id, companyId: input.companyId });
         await tx.insert(toolConnectionInstalls).values({ companyId: input.companyId, connectionId: id, targetType: "company", targetId: input.companyId, createdByUserId: userId });
       }
-      await logActivity(tx as unknown as Db, { companyId: input.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), action: "ai_connection.pool_saved", entityType: "tool_connection", entityId: id, details: { enabled: config.enabled, memberCount: config.members.length, mode: config.mode } });
+      await logActivity(tx as unknown as Db, { companyId: input.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), action: "ai_connection.pool_saved", entityType: "tool_connection", entityId: id, details: { enabled: config.enabled, memberCount: config.members.length, mode: config.mode, failover: config.failover === true } });
     });
     return (await list(input.companyId)).find((p) => p.id === id)!;
   }
@@ -205,7 +207,55 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
     } finally { if (timer) clearTimeout(timer); }
   }
 
-  async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; persisted?: AiConnectionRouterSelection }) {
+  /**
+   * Provider usage limits the host itself recorded for this agent on each
+   * member's account. Failover trusts only this evidence: the same failure
+   * classification and reset parsing that hold an agent's work until a reset.
+   */
+  async function memberLimits(companyId: string, agentId: string, members: AiConnectionPoolMember[], now: Date) {
+    const limits = new Map<string, MemberLimit>();
+    if (!(await agentHasProviderLimitEvidence(db, { companyId, agentId, now }))) return limits;
+    for (const member of members) {
+      const cooldown = await agentProviderLimitCooldown(db, { companyId, agentId, now, credential: { kind: "grants", grantIds: [member.binding.grantId] } });
+      if (cooldown) limits.set(member.id, { resetAt: cooldown.resetAt, resetReported: cooldown.resetReported, sourceRunId: cooldown.sourceRunId });
+    }
+    return limits;
+  }
+
+  /**
+   * Whether a run that ended on a provider usage limit can continue now on
+   * another member of its failover pool. Null when failover does not apply:
+   * the run used no pool, the pool has failover off, or the host holds no
+   * limit evidence for the run's own member (so a retry could pick it again).
+   */
+  async function failoverOutlook(input: { companyId: string; agentId: string; userId: string | null; adapterType: string; contextSnapshot: unknown; now?: Date }) {
+    const context = input.contextSnapshot && typeof input.contextSnapshot === "object" ? input.contextSnapshot as Record<string, unknown> : {};
+    const used = context.aiRouterSelection as Partial<AiConnectionRouterSelection> | undefined;
+    if (typeof used?.poolId !== "string" || typeof used.memberId !== "string") return null;
+    if (!(await instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) return null;
+    const [record] = await db.select({ pool: aiConnectionPools, connectionStatus: toolConnections.status }).from(aiConnectionPools)
+      .innerJoin(toolConnections, and(eq(toolConnections.id, aiConnectionPools.id), eq(toolConnections.companyId, aiConnectionPools.companyId)))
+      .where(and(eq(aiConnectionPools.id, used.poolId), eq(aiConnectionPools.companyId, input.companyId)));
+    if (!record || record.connectionStatus === "archived" || !record.pool.config.enabled || record.pool.config.failover !== true) return null;
+    const now = input.now ?? new Date();
+    const members = record.pool.config.members;
+    const limits = await memberLimits(input.companyId, input.agentId, members, now);
+    if (!limits.has(used.memberId)) return null;
+    let available = false;
+    let nextResetAt: Date | null = null;
+    for (const member of members) {
+      try {
+        const effective = poolMemberRuntimeConfig(member, input.adapterType);
+        await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: member.binding, model: effective.config.model, runnerProvider: effective.config.provider, acpxAgent: effective.config.acpxAgent });
+      } catch { continue; }
+      const limit = limits.get(member.id);
+      if (!limit) available = true;
+      else if (!nextResetAt || limit.resetAt < nextResetAt) nextResetAt = limit.resetAt;
+    }
+    return { poolId: used.poolId, available, nextResetAt };
+  }
+
+  async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; persisted?: AiConnectionRouterSelection; runId?: string | null; issueId?: string | null }) {
     const pinWhere = and(eq(aiConnectionTaskPins.companyId, input.companyId), eq(aiConnectionTaskPins.poolId, input.poolId), eq(aiConnectionTaskPins.agentId, input.agentId), eq(aiConnectionTaskPins.taskKey, input.taskKey));
     const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
     if (input.persisted) {
@@ -218,6 +268,7 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       return input.persisted;
     }
     await enabled();
+    let skipFailback = false;
     for (let attempt = 0; attempt < 20; attempt++) {
       const [record] = await db.select({ pool: aiConnectionPools, connectionStatus: toolConnections.status }).from(aiConnectionPools)
         .innerJoin(toolConnections, and(eq(toolConnections.id, aiConnectionPools.id), eq(toolConnections.companyId, aiConnectionPools.companyId)))
@@ -232,15 +283,37 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       if (!cursor) throw unprocessable("The connection pool cursor is unavailable");
       const pool: AiConnectionPool = { ...row.config, id: row.id, companyId: row.companyId, pluginKey: row.pluginKey, revision: row.revision };
       const deadline = Date.now() + 15_000;
+      const now = new Date();
+      // Failover is opt-in per pool. Without it a started task never changes account.
+      const limits = pool.failover === true
+        ? await memberLimits(input.companyId, input.agentId, pin && !pool.members.some(member => member.id === pin.member.id) ? [...pool.members, pin.member] : pool.members, now)
+        : new Map<string, MemberLimit>();
+      const homeMemberId = pin ? pin.selection.failover?.homeMemberId ?? pin.member.id : null;
+      const home = pin && homeMemberId !== pin.member.id ? pool.members.find(member => member.id === homeMemberId) : undefined;
+      // A moved task returns to the member it started on once that member's
+      // limit has reset. Otherwise it moves only while its own member is limited.
+      const plan: "allocate" | "pinned" | "failover" | "failback" = !pin ? "allocate"
+        : pool.failover !== true ? "pinned"
+        : home && !limits.has(home.id) && !skipFailback ? "failback"
+        : limits.has(pin.member.id) ? "failover" : "pinned";
+      const strict = plan === "pinned";
+      const offered = plan === "pinned" ? [pin!.member] : plan === "failback" ? [home!] : pool.members;
       const candidates: AiConnectionRouterRequest["candidates"] = [];
-      for (const member of pin ? [pin.member] : pool.members) {
+      let earliestReset: Date | null = null;
+      for (const member of offered) {
         try {
           const effective = poolMemberRuntimeConfig(member, input.adapterType, input.overrides);
           const selection: AiConnectionRouterSelection = { poolId: row.id, memberId: member.id, binding: member.binding, runtimeConfig: effective.config, notes: effective.notes };
           await validateSelection(selection);
+          // The host never starts work on an account it knows is out of usage.
+          // A task adopting the pool keeps the account its saved session used.
+          const limit = strict || (plan === "allocate" && input.requireExisting) ? undefined : limits.get(member.id);
+          if (limit) { if (!earliestReset || limit.resetAt < earliestReset) earliestReset = limit.resetAt; continue; }
           candidates.push({ member, runtimeConfig: effective.config, notes: effective.notes });
-        } catch (error) { if (pin) throw error; }
+        } catch (error) { if (strict) throw error; }
       }
+      if (plan === "failback" && candidates.length === 0) { skipFailback = true; continue; }
+      if (candidates.length === 0 && earliestReset) throw new AiConnectionPoolExhausted(new Date(Math.max(Date.now() + 1000, earliestReset.getTime())).toISOString(), pool.id);
       if (!pin && input.requireExisting) {
         const existing = candidates.find((candidate) => candidate.member.binding.grantId === input.existingGrantId);
         if (!existing) throw unprocessable("Reset this task session before adopting the connection pool");
@@ -251,27 +324,65 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         for (let i = 0; i < candidates.length && Date.now() < deadline; i += 4) await Promise.all(candidates.slice(i, i + 4).map(async (candidate) => { candidate.usage = await probe(candidate.member, input.companyId, input.userId!, deadline); }));
       }
       const authorizedPool = { ...pool, members: candidates.map((candidate) => candidate.member) };
-      const result = await workerManager.call(plugin.id, "routeAiConnection", { companyId: input.companyId, pool: authorizedPool, memberOrder: pool.members.map((member) => member.id), agentId: input.agentId, taskKey: input.taskKey, lastMemberId: cursor.lastMemberId, cursorVersion: cursor.version, ...(pin ? { pinnedMemberId: pin.member.id } : {}), candidates, now: new Date().toISOString() }, 5000);
+      const result = await workerManager.call(plugin.id, "routeAiConnection", { companyId: input.companyId, pool: authorizedPool, memberOrder: pool.members.map((member) => member.id), agentId: input.agentId, taskKey: input.taskKey, lastMemberId: cursor.lastMemberId, cursorVersion: cursor.version, ...(plan === "pinned" ? { pinnedMemberId: pin!.member.id } : plan === "failback" ? { pinnedMemberId: home!.id } : {}),
+        ...(pin && (plan === "failover" || plan === "failback") ? { failover: { kind: plan, homeMemberId: homeMemberId!, fromMemberId: pin.member.id } } : {}),
+        candidates, now: now.toISOString() }, 5000);
+      // A router that will not take the first member back leaves the task where it is.
+      if (plan === "failback" && result.kind !== "selected") { skipFailback = true; continue; }
       if (result.kind === "exhausted") {
         const retry = Date.parse(result.retryAt);
         throw new AiConnectionPoolExhausted(new Date(Number.isFinite(retry) ? Math.max(Date.now() + 1000, retry) : Date.now() + 60_000).toISOString(), pool.id);
       }
       if (result.kind !== "selected") throw unprocessable("No pool account is permitted and compatible for this task");
       const candidate = candidates.find((v) => v.member.id === result.memberId);
-      if (!candidate || (pin && candidate.member.id !== pin.member.id)) throw unprocessable("The router returned an unauthorized member");
+      if (!candidate || (plan === "pinned" && candidate.member.id !== pin!.member.id)) throw unprocessable("The router returned an unauthorized member");
       const selected: AiConnectionRouterSelection = { poolId: row.id, memberId: candidate.member.id, binding: candidate.member.binding, runtimeConfig: candidate.runtimeConfig, notes: candidate.notes };
-      if (pin) return selected;
+      if (plan === "pinned") return { ...selected, ...(pin!.selection.failover ? { failover: pin!.selection.failover } : {}) };
+      type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+      const assertStillRoutable = async (tx: Tx) => {
+        const [currentPlugin] = await tx.select().from(plugins).where(eq(plugins.id, plugin.id)).for("share");
+        if (currentPlugin?.status !== "ready") throw unprocessable("The router plugin was disabled during allocation");
+        await tx.select({ id: instanceSettings.id }).from(instanceSettings).where(eq(instanceSettings.singletonKey, "default")).for("share");
+        if (!(await instanceSettingsService(tx as unknown as Db).getExperimental()).enableAiConnectionRouters) throw unprocessable("AI connection routers were disabled during allocation");
+        await validateSelection(selected, tx as unknown as Db);
+      };
+      if (pin && (plan === "failover" || plan === "failback")) {
+        const fromLimit = limits.get(pin.member.id);
+        const homeLimit = limits.get(homeMemberId!) ?? fromLimit;
+        // Returning to the first member ends the failover; moving on keeps the first member as home.
+        const failover: AiConnectionRouterFailover | undefined = plan === "failback" || !homeLimit ? undefined : {
+          homeMemberId: homeMemberId!, fromMemberId: pin.member.id, resetAt: homeLimit.resetAt.toISOString(),
+          resetReported: homeLimit.resetReported, sourceRunId: fromLimit?.sourceRunId ?? homeLimit.sourceRunId, movedAt: now.toISOString(),
+        };
+        const stored: AiConnectionRouterSelection = { ...selected, ...(failover ? { failover } : {}) };
+        const moved = await db.transaction(async (tx) => {
+          const [locked] = await tx.select().from(aiConnectionTaskPins).where(pinWhere).for("update");
+          if (!locked || locked.selection.memberId !== pin.selection.memberId) return { retry: true };
+          const [current] = await tx.select().from(aiConnectionPools).where(and(eq(aiConnectionPools.id, row.id), eq(aiConnectionPools.companyId, input.companyId))).for("share");
+          if (!current || current.revision !== row.revision) return { retry: true };
+          await assertStillRoutable(tx);
+          await tx.update(aiConnectionTaskPins).set({ selection: stored, member: candidate.member }).where(eq(aiConnectionTaskPins.id, locked.id));
+          // On the task when there is one, so the move shows in the task's own activity.
+          await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "system", agentId: input.agentId, runId: input.runId ?? null,
+            action: plan === "failback" ? "ai_connection.pool_failback" : "ai_connection.pool_failover",
+            ...(input.issueId ? { entityType: "issue", entityId: input.issueId } : { entityType: "tool_connection", entityId: row.id }),
+            details: { poolId: row.id, taskKey: input.taskKey, reason: plan === "failback" ? "provider_limit_reset" : "provider_quota",
+              fromMemberId: pin.member.id, fromConnectionId: pin.member.binding.connectionId, fromProvider: pin.member.binding.provider,
+              toMemberId: candidate.member.id, toConnectionId: candidate.member.binding.connectionId, toProvider: candidate.member.binding.provider,
+              homeMemberId, resetAt: fromLimit?.resetAt.toISOString() ?? null, resetReported: fromLimit?.resetReported ?? null, sourceRunId: fromLimit?.sourceRunId ?? null } });
+          return { retry: false };
+        });
+        if (moved.retry) continue;
+        return { ...stored, transition: { kind: plan, fromMemberId: pin.member.id, toMemberId: candidate.member.id,
+          fromProvider: pin.member.binding.provider, toProvider: candidate.member.binding.provider, at: now.toISOString() } };
+      }
       const committed = await db.transaction(async (tx) => {
         const [locked] = await tx.select().from(aiConnectionRouterCursors).where(and(eq(aiConnectionRouterCursors.poolId, row.id), eq(aiConnectionRouterCursors.companyId, input.companyId))).for("update");
         const [existing] = await tx.select().from(aiConnectionTaskPins).where(pinWhere);
         if (existing) return { retry: true };
         const [current] = await tx.select().from(aiConnectionPools).where(and(eq(aiConnectionPools.id, row.id), eq(aiConnectionPools.companyId, input.companyId))).for("share");
         if (!locked || locked.version !== cursor.version || !current || current.revision !== row.revision) return { retry: true };
-        const [currentPlugin] = await tx.select().from(plugins).where(eq(plugins.id, plugin.id)).for("share");
-        if (currentPlugin?.status !== "ready") throw unprocessable("The router plugin was disabled during allocation");
-        await tx.select({ id: instanceSettings.id }).from(instanceSettings).where(eq(instanceSettings.singletonKey, "default")).for("share");
-        if (!(await instanceSettingsService(tx as unknown as Db).getExperimental()).enableAiConnectionRouters) throw unprocessable("AI connection routers were disabled during allocation");
-        await validateSelection(selected, tx as unknown as Db);
+        await assertStillRoutable(tx);
         await tx.insert(aiConnectionTaskPins).values({ companyId: input.companyId, poolId: row.id, agentId: input.agentId, taskKey: input.taskKey, selection: selected, member: candidate.member });
         await tx.update(aiConnectionRouterCursors).set({ lastMemberId: candidate.member.id, version: sql`${aiConnectionRouterCursors.version} + 1` }).where(eq(aiConnectionRouterCursors.poolId, row.id));
         await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "system", agentId: input.agentId, action: "ai_connection.pool_selected", entityType: "tool_connection", entityId: row.id, details: { memberId: candidate.member.id, connectionId: candidate.member.binding.connectionId, taskKey: input.taskKey } });
@@ -281,5 +392,5 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
     }
     throw conflict("Concurrent pool selections changed the cursor; retry this task");
   }
-  return { catalog, list, selectable, inspect, save, remove, resolve };
+  return { catalog, list, selectable, inspect, save, remove, resolve, failoverOutlook };
 }

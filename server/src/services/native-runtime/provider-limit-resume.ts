@@ -19,6 +19,13 @@ import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
 
+/**
+ * Whether a run's connection pool can continue its task on another account
+ * now (see heartbeat/pool-failover.ts). Null when failover does not apply.
+ */
+export type PoolFailoverOutlookReader = (run: typeof heartbeatRuns.$inferSelect) =>
+  Promise<{ available: boolean; nextResetAt: Date | null } | null>;
+
 /** The chat service's Retry callback, which a connected conversation's Retry needs. */
 export type PrepareChatRetry = NonNullable<Parameters<typeof requestTaskRetry>[0]["prepareChatRetry"]>;
 
@@ -202,7 +209,7 @@ type NotRetriedReason = keyof typeof NOT_RETRIED;
  * prevent a second request.
  */
 export async function requestProviderLimitResumeRetry(db: Db, input: {
-  companyId: string; actionId: string; prepareChatRetry?: PrepareChatRetry;
+  companyId: string; actionId: string; prepareChatRetry?: PrepareChatRetry; poolFailover?: PoolFailoverOutlookReader;
 }, now = new Date()): Promise<Outcome> {
   const [action] = await db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
@@ -225,7 +232,13 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
     return done("source_run_mismatch");
   const reset = await readNativeUsageLimitReset(db, run, holdStartupLimit(action.evidence));
   if (!reset) return done("reset_unknown");
-  if (!reset.withinAutomaticWait) {
+  // A failover pool continues the task on another account before this account's reset.
+  const failover = reset.resetAt.getTime() > now.getTime() && input.poolFailover
+    ? await input.poolFailover(run).catch((error: unknown) => {
+      logger.warn({ err: error, runId: run.id }, "pool failover outlook failed; waiting for the reset");
+      return null;
+    }) : null;
+  if (!failover?.available && !reset.withinAutomaticWait) {
     // Too far out to wait by itself: the hold names the reset and leaves the
     // Retry to the user; it never promised an automatic one.
     await db.update(issueRecoveryActions).set({
@@ -237,7 +250,7 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
       decidedAt: now.toISOString() });
     return { requested: false, reason: "reset_beyond_wait" };
   }
-  if (reset.resetAt.getTime() > now.getTime()) {
+  if (!failover?.available && reset.resetAt.getTime() > now.getTime()) {
     // A hold saved by an earlier release names no reset; tell its reader when work resumes.
     if (!action.evidence?.providerLimitResetAt) {
       const actorId = await accountableUser(db, run);
@@ -249,7 +262,10 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
         updatedAt: now,
       }).where(and(eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "active")));
     }
-    return { requested: false, waitUntil: reset.resetAt };
+    // Another pool account may reset first; check again then.
+    const sooner = failover?.nextResetAt && failover.nextResetAt.getTime() < reset.resetAt.getTime()
+      ? new Date(Math.max(failover.nextResetAt.getTime(), now.getTime() + 60_000)) : null;
+    return { requested: false, waitUntil: sooner ?? reset.resetAt };
   }
   if (now.getTime() - reset.resetAt.getTime() > STALE_RESET_MS) return done("reset_stale", { resetAt: reset.resetAt.toISOString() });
   const issueId = action.sourceIssueId;
@@ -277,7 +293,7 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
       initiatedBy: "provider_limit_reset", prepareChatRetry: input.prepareChatRetry });
     if (!receipt.accepted || !receipt.requestId) return done("retry_stale");
     await settle(db, action.id, { state: "requested", requestId: receipt.requestId, resetAt: reset.resetAt.toISOString(),
-      requestedAt: now.toISOString() });
+      requestedAt: now.toISOString(), ...(failover?.available ? { poolFailover: true } : {}) });
     return { requested: true, requestId: receipt.requestId };
   } catch (error) {
     // Authority or conversation checks refused it; the visible Retry remains.
@@ -301,7 +317,8 @@ export function registerProviderLimitResumeWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   owner: { resume(companyId: string, requestId: string): Promise<unknown>; schedulingSuppressed(): Promise<boolean>;
     /** Read when a Retry is requested: the chat service registers it after startup. */
-    prepareChatRetry?: () => PrepareChatRetry | undefined },
+    prepareChatRetry?: () => PrepareChatRetry | undefined;
+    poolFailover?: PoolFailoverOutlookReader },
   canRun: () => boolean,
 ) {
   const cursors = new Map<string, string>();
@@ -331,7 +348,7 @@ export function registerProviderLimitResumeWork(
     check: async entry => {
       if (await owner.schedulingSuppressed()) return { ...entry, dueAt: Date.now() + 5 * 60_000 };
       const outcome = await requestProviderLimitResumeRetry(db, { companyId: entry.companyId, actionId: entry.id,
-        prepareChatRetry: owner.prepareChatRetry?.() });
+        prepareChatRetry: owner.prepareChatRetry?.(), poolFailover: owner.poolFailover });
       if ("waitUntil" in outcome) return { ...entry, dueAt: outcome.waitUntil.getTime() };
       if (outcome.requested) await owner.resume(entry.companyId, outcome.requestId).catch((error: unknown) =>
         logger.warn({ err: error, actionId: entry.id }, "provider limit Retry remains queued"));

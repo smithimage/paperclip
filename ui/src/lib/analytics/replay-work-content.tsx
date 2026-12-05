@@ -179,6 +179,8 @@ const NOT_A_SOURCE_CHANGE = new Set([
   "tool_connection.credential_resolution",
   "tool_connection.webhook_processed",
   "ai_connection.credential_refreshed",
+  "ai_connection.pool_failover",
+  "ai_connection.pool_failback",
   "chat_endpoint.webhook_verified",
 ]);
 

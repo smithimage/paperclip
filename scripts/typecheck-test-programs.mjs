@@ -57,6 +57,7 @@ export const PROGRAM_DURATION_WEIGHTS = {
   "packages/plugins/sandbox-providers/boxd/tsconfig.test.json": 3.7,
   "packages/plugins/examples/plugin-orchestration-smoke-example/tsconfig.test.json": 1.6,
   "packages/kv-demo-mcp-server/tsconfig.test.json": 1.5,
+  "packages/plugins/examples/plugin-ai-connection-failover-router/tsconfig.json": 1,
   "scripts/scale-ramp/tsconfig.json": 0.4,
   "packages/plugins/sandbox-providers/cloudflare/bridge-template/tsconfig.test.json": 0.4,
 };
@@ -90,6 +91,7 @@ export const PROGRAMS = [
   "packages/paperclip-runner/tsconfig.browser.test.json",
   "packages/paperclip-runner/tsconfig.surfaces.test.json",
   "packages/paperclip-runner/tsconfig.test.json",
+  "packages/plugins/examples/plugin-ai-connection-failover-router/tsconfig.json",
   "packages/plugins/examples/plugin-orchestration-smoke-example/tsconfig.test.json",
   "packages/plugins/plugin-workspace-diff/tsconfig.test.json",
   "packages/plugins/sdk/tsconfig.test.json",
@@ -180,6 +182,9 @@ export function selectTestPrograms(changedFiles, programs = PROGRAMS) {
     }
     if (program.startsWith("packages/paperclip-runner/")) {
       return sharedChanged || runnerChanged;
+    }
+    if (program === "packages/plugins/examples/plugin-ai-connection-failover-router/tsconfig.json") {
+      return sdkOrSharedChanged || hasPrefix(changedFiles, ["packages/plugins/examples/plugin-ai-connection-failover-router/"]);
     }
     if (program === "packages/plugins/examples/plugin-orchestration-smoke-example/tsconfig.test.json") {
       return sdkOrSharedChanged || hasPrefix(changedFiles, ["packages/plugins/examples/plugin-orchestration-smoke-example/"]);
