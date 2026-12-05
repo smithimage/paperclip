@@ -57,9 +57,11 @@ Then, in the board:
    started tasks to the next connection at a usage limit**.
 4. In each agent's runtime settings, select the pool as its AI connection.
 
-A pool that crosses providers needs an agent on the Paperclip Runner adapter. A
-legacy `claude_local` or `codex_local` agent can use only the accounts of its
-own provider.
+Failover between providers, for example Claude to ChatGPT and back, needs an
+agent on Paperclip Runner (**Upgrade to Paperclip Runner** in the agent's
+settings). A legacy `claude_local` or `codex_local` agent runs one provider's
+harness, so it can use only the accounts of its own provider. The agent's
+settings and the run details show a warning in that case.
 
 ## Develop
 
