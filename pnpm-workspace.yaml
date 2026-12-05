@@ -9,6 +9,8 @@ packages:
   # Keep this smoke fixture installable as a local plugin example without
   # forcing PRs to commit pnpm-lock.yaml for a new workspace importer.
   - "!packages/plugins/examples/plugin-orchestration-smoke-example"
+  # The same for the ordered failover router of AI connection pools.
+  - "!packages/plugins/examples/plugin-ai-connection-failover-router"
   - server
   - ui
   - cli

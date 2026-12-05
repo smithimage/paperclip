@@ -34,6 +34,7 @@ the original run ID as an affinity key in retry context. Conflicts retry at most
 Pins snapshot the concrete binding and member profile. Removing or editing a
 member affects future allocations. Composer changes can change a supported
 model or effort, with a note on fallback, but never the account or harness.
+Only a pool that opts in to failover (below) can move a pin to another account.
 Session reset and compaction retain the pin. Revocation requires operator repair.
 Authentication repair uses the failed run’s durable concrete allocation and
 current member permissions; reconnect-and-continue preserves the agent’s pool
@@ -64,6 +65,59 @@ the chosen threshold wait; known exhaustion defers pinned turns. The deferred
 run schedules `ai_connection_pool_wait` without spending the failure retry
 budget, and the UI labels that retry as **Pool exhausted**.
 
+## Failover of a started task (opt-in)
+
+A pool can set `failover: true` (**Advanced → Move started tasks to the next
+connection at a usage limit**). It is off by default, and without it a pin never
+changes. With it, the host can move a pin, under these rules:
+
+- **Evidence.** The host moves a pin only on its own provider usage-limit
+  evidence for this agent on the pinned account: a recent run that ended with
+  the `provider_quota` or `native_provider_usage_limit` classification, with the
+  reset time that the failure reported. This is the same evidence, and the same
+  reset parsing, that holds an agent's new work until a reset. A run that
+  succeeded later on the account clears it. Authentication failures, refusals,
+  transient errors, and a quota failure that needs a billing action never move
+  a pin.
+- **Candidates.** For a failover pool the host removes every member with such
+  evidence before it asks the router, for new tasks too. So no router can start
+  work on an account that the host knows is out of usage. The request carries
+  `failover: { kind, homeMemberId, fromMemberId }` and no `pinnedMemberId`.
+  Every candidate passed the ordinary authorization for the task's responsible
+  user and agent. A task never moves to an account that user may not use.
+- **Stickiness.** The pin records the member the task started on (its home) in
+  `selection.failover`. The task stays on its new member while the home member
+  is limited, and returns to the home member at the first run that starts after
+  that member's limit reset. When the provider reported no reset, the default
+  one-hour cooldown is the probe interval. A run never changes account after it
+  starts. A task returns only to its home member, never to an intermediate one.
+- **All members limited.** The run does not start, and the existing
+  `ai_connection_pool_wait` retry (**Pool exhausted**) waits for the earliest
+  reset among the permitted members.
+- **Retry timing.** A run that a usage limit ends retries at once when another
+  member can take the task, and at the earliest reset when none can. A Paperclip
+  Runner usage-limit hold asks for the task's Retry on the same schedule. Other
+  failures keep their ordinary retry.
+- **Handoff.** The new account or harness cannot resume the old session. The
+  changed account resets the session through the ordinary fingerprint check, and
+  the run starts from the standard fresh-session handoff (request, recent
+  messages, task documents, continuation summary, and run summaries) in the same
+  workspace.
+- **Records.** Each move writes one activity record,
+  `ai_connection.pool_failover` or `ai_connection.pool_failback`, on the task
+  when the run has one and on the pool otherwise. The run that moved shows the
+  move in its run details and run events, and `aiRouterSelection.transition` in
+  its context. Budgets do not depend on the account: every run passes the
+  ordinary company, agent, and project budget checks again.
+
+A legacy adapter accepts only members of its own provider. A pool that crosses
+providers, for example a Claude subscription and a ChatGPT subscription, needs
+an agent on the Paperclip Runner adapter, where each member selects its harness.
+
+`packages/plugins/examples/plugin-ai-connection-failover-router` is an
+open-source router that uses the members in the pool's order. It keeps no state,
+because the host owns the limit evidence and every pin move.
+
 Operators choose **Connectors → AI connection pool → Add connection pool**,
 select existing accounts, arrange their order, and create a paused connection.
 The normal account page supports rename, member changes, enabling, and removal.
@@ -87,7 +141,7 @@ Configuration and committed selection are recorded in activity records. Runs
 record the selected member/profile and override notes in the local run log and
 recovery context. These records stay in the instance database.
 
-Tests: `cd server && pnpm exec vitest run src/__tests__/ai-connection-router.test.ts`
+Tests: `cd server && pnpm exec vitest run src/__tests__/ai-connection-router.test.ts src/__tests__/ai-connection-pool-failover.test.ts`
 plus the existing AI connection, retry accounting, run-dispatch and UI suites.
 
 ## UI review in Storybook

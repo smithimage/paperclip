@@ -24,6 +24,12 @@ export const aiConnectionPoolConfigSchema = z.object({
   enabled: z.boolean().default(false),
   mode: z.enum(["round_robin", "usage_aware"]).default("round_robin"),
   thresholdPercent: z.number().int().min(1).max(100).default(90),
+  /**
+   * Opt-in. A started task may move to another permitted member when the host
+   * has provider usage-limit evidence for its pinned member, and returns to its
+   * first member after that member's limit resets. Absent means off.
+   */
+  failover: z.boolean().optional(),
   members: z.array(aiConnectionPoolMemberSchema).min(1).max(100),
 }).strict().superRefine((v, ctx) => {
   const ids = new Set<string>();
@@ -55,6 +61,11 @@ export interface AiConnectionRouterRequest {
   /** Opaque IDs preserve order without exposing unauthorized account metadata. */
   memberOrder: string[];
   pinnedMemberId?: string;
+  /**
+   * Present when the host re-allocates a started task of a failover pool.
+   * The candidates then exclude every member with a known usage limit.
+   */
+  failover?: { kind: "failover" | "failback"; homeMemberId: string; fromMemberId: string };
   candidates: Array<{ member: AiConnectionPoolMember; runtimeConfig: Record<string, unknown>; notes: string[]; usage?: AiConnectionUsage }>;
   now: string;
 }
@@ -68,12 +79,39 @@ export interface AiConnectionPoolSaveInput {
   expectedRevision?: number;
   config: AiConnectionPoolConfig;
 }
+/** Why a started task runs on a member other than the one it started on. */
+export interface AiConnectionRouterFailover {
+  /** The member the task started on. The task returns to it after its limit resets. */
+  homeMemberId: string;
+  /** The member whose provider usage limit made the task move. */
+  fromMemberId: string;
+  /** When that limit is expected to reset. */
+  resetAt: string;
+  /** False when the provider reported no reset and the default cooldown applies. */
+  resetReported: boolean;
+  /** The run whose failure recorded the limit, when known. */
+  sourceRunId: string | null;
+  movedAt: string;
+}
+/** A pin move made for one run. Recorded on that run only, never on the pin. */
+export interface AiConnectionRouterTransition {
+  kind: "failover" | "failback";
+  fromMemberId: string;
+  toMemberId: string;
+  /** AI providers of the two accounts, for display. */
+  fromProvider: string;
+  toProvider: string;
+  at: string;
+}
 export interface AiConnectionRouterSelection {
   poolId: string;
   memberId: string;
   binding: AiConnectionBinding;
   runtimeConfig: Record<string, unknown>;
   notes: string[];
+  /** Set while the task runs away from its first member after a usage limit. */
+  failover?: AiConnectionRouterFailover;
+  transition?: AiConnectionRouterTransition;
 }
 
 /** Stable, collision-free catalog identity across plugin reinstallations. */
