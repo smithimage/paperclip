@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { aiConnectionBindingSchema, type AiConnectionBinding } from "./ai-connections.js";
+import { aiConnectionBindingSchema, isAiConnectionCompatible, type AiConnectionBinding } from "./ai-connections.js";
 import type { AiConnectionUsage } from "./ai-connection-usage.js";
 
 export const aiConnectionRouterBindingSchema = z.object({
@@ -131,4 +131,16 @@ export function aiConnectionRouterAppDefinition(pluginKey: string, descriptor: {
 export function aiConnectionRouterPluginKey(connection: { config?: Record<string, unknown> | null }): string | null {
   const router = connection.config?.aiRouter;
   return router && typeof router === "object" && "pluginKey" in router && typeof router.pluginKey === "string" ? router.pluginKey : null;
+}
+
+/**
+ * How many accounts of a failover pool an agent cannot fail over to because of
+ * its runner. Paperclip Runner selects the harness of each pool account. A
+ * legacy adapter runs one provider's harness, so it cannot use an account of
+ * another provider. Zero for a pool without failover, where a task never moves.
+ */
+export function aiConnectionPoolAccountsOutsideHarness(pool: Pick<AiConnectionPoolConfig, "members" | "failover">, adapterType: string): number {
+  if (pool.failover !== true || adapterType === "paperclip_runner") return 0;
+  return pool.members.filter(member => !isAiConnectionCompatible(member.binding, adapterType,
+    member.profile.model, member.profile.provider, member.profile.acpxAgent)).length;
 }

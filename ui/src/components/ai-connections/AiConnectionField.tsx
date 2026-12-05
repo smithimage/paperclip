@@ -4,6 +4,7 @@ import { CARD_ENTER, CARD_EXIT } from "../onboarding/onboarding-motion";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   aiConnectionBindingSchema,
+  aiConnectionPoolAccountsOutsideHarness,
   isAiConnectionCompatible,
   type AiRuntimeConnectionBinding,
   type AiAuthMethod,
@@ -181,6 +182,9 @@ export function AiConnectionField({
       ?? accounts.data?.connections.find((account) => account.provider === provider && account.isDefault)?.method
       ?? (provider === "openrouter" || provider === "google" || provider === "github" ? "api_key" : "subscription");
   const compatiblePools = agentId ? accounts.data?.pools?.filter(pool => pool.enabled && pool.members.some(member => isAiConnectionCompatible(member.binding, routerAdapterType ?? adapterType, member.profile.model, member.profile.provider, member.profile.acpxAgent))) ?? [] : [];
+  const selectedPool = value?.mode === "router" ? accounts.data?.pools?.find(pool => pool.id === value.connectionId) : undefined;
+  // A legacy runner runs one provider's harness. Only Paperclip Runner selects the harness of each pool account.
+  const poolAccountsOutsideHarness = selectedPool ? aiConnectionPoolAccountsOutsideHarness(selectedPool, routerAdapterType ?? adapterType) : 0;
   if (!provider) return null;
   if (legacy && !value && !adopting)
     return (
@@ -207,7 +211,12 @@ export function AiConnectionField({
           {compatiblePools.map(pool => <option key={pool.id} value={pool.id}>{pool.name} · Experimental pool</option>)}
           {value?.mode === "router" && !compatiblePools.some(pool => pool.id === value.connectionId) && <option value={value.connectionId}>Pool unavailable — enable routing and the pool</option>}
         </select>
-        {value?.mode === "router" && <span className="text-muted-foreground">New tasks rotate. Existing tasks keep their account.</span>}
+        {value?.mode === "router" && <span className="text-muted-foreground">{selectedPool?.failover
+          ? "New tasks rotate. A started task keeps its account until that account reaches a usage limit."
+          : "New tasks rotate. Existing tasks keep their account."}</span>}
+        {poolAccountsOutsideHarness > 0 && <span role="alert" className="block text-destructive">
+          {poolAccountsOutsideHarness === 1 ? "1 account" : `${poolAccountsOutsideHarness} accounts`} of this pool {poolAccountsOutsideHarness === 1 ? "uses" : "use"} another provider. This agent's legacy runner cannot use {poolAccountsOutsideHarness === 1 ? "it" : "them"}. Upgrade the agent to Paperclip Runner to fail over between providers.
+        </span>}
       </label>}
       {value?.mode !== "router" && <AiConnectionSelect
         adapterType={adapterType}

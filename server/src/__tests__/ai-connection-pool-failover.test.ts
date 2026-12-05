@@ -5,7 +5,7 @@ import { activityLog, agentWakeupRequests, agents, aiConnectionPools, aiConnecti
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import type { AiConnectionPoolMember, AiConnectionRouterRequest } from "@paperclipai/shared";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
-import { AiConnectionPoolExhausted, aiConnectionRouterService } from "../services/ai-connection-router.js";
+import { AiConnectionPoolExhausted, aiConnectionRouterService, legacyRunnerFailoverNote } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -166,6 +166,28 @@ describe("AI connection pool failover: account selection", () => {
     await usageLimit(agent.id, codex, new Date(Date.now() + 2 * HOUR_MS));
     expect(await resolveFor(agent.id, pool.id, "task")).toMatchObject({ memberId: claude.id, runtimeConfig: { provider: "acpx", acpxAgent: "claude" },
       transition: { kind: "failover", fromProvider: "openai", toProvider: "anthropic" } });
+  });
+
+  it("fails over between providers on Paperclip Runner only: a legacy runner keeps its own provider and says why", async () => {
+    const pool = await makePool();
+    const runner = await makeAgent("Runner across providers");
+    const onRunner = await resolveFor(runner.id, pool.id, "task");
+    expect(onRunner.notes).toEqual([]);
+    await usageLimit(runner.id, claude, new Date(Date.now() + 2 * HOUR_MS));
+    expect(await resolveFor(runner.id, pool.id, "task")).toMatchObject({ memberId: codex.id, notes: [],
+      transition: { kind: "failover", fromProvider: "anthropic", toProvider: "openai" } });
+
+    const legacy = await makeAgent("Legacy Claude", pool.id, { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5" } });
+    const asLegacy = (taskKey: string) => service().resolve({ companyId, poolId: pool.id, agentId: legacy.id, userId: "alice", adapterType: "claude_local", taskKey });
+    const first = await asLegacy("task");
+    expect(first.memberId).toBe(claude.id);
+    expect(first.notes).toEqual([legacyRunnerFailoverNote(1)]);
+    const limited = await usageLimit(legacy.id, claude, new Date(Date.now() + 2 * HOUR_MS));
+    // The ChatGPT account is not offered to the Claude harness, so the task waits for the reset.
+    await expect(asLegacy("task")).rejects.toMatchObject({ code: "ai_connection_pool_exhausted" });
+    expect(await moves(legacy.id)).toEqual([]);
+    await endLimit(limited.id);
+    expect((await asLegacy("task")).memberId).toBe(claude.id);
   });
 
   it.each([
