@@ -110,9 +110,12 @@ changes. With it, the host can move a pin, under these rules:
   its context. Budgets do not depend on the account: every run passes the
   ordinary company, agent, and project budget checks again.
 
-A legacy adapter accepts only members of its own provider. A pool that crosses
-providers, for example a Claude subscription and a ChatGPT subscription, needs
-an agent on the Paperclip Runner adapter, where each member selects its harness.
+Failover between providers, for example from a Claude subscription to a ChatGPT
+subscription and back, needs an agent on the Paperclip Runner adapter, where
+each member selects its harness. A legacy adapter runs one provider's harness,
+so it accepts only members of its own provider. For such an agent the selection
+carries a note, and the agent's settings show a warning, that name the number of
+pool accounts it cannot use and point to **Upgrade to Paperclip Runner**.
 
 `packages/plugins/examples/plugin-ai-connection-failover-router` is an
 open-source router that uses the members in the pool's order. It keeps no state,
