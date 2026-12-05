@@ -48,6 +48,7 @@ export const PROGRAMS = [
   "packages/paperclip-runner/tsconfig.browser.test.json",
   "packages/paperclip-runner/tsconfig.surfaces.test.json",
   "packages/paperclip-runner/tsconfig.test.json",
+  "packages/plugins/examples/plugin-ai-connection-failover-router/tsconfig.json",
   "packages/plugins/examples/plugin-orchestration-smoke-example/tsconfig.test.json",
   "packages/plugins/plugin-workspace-diff/tsconfig.test.json",
   "packages/plugins/sdk/tsconfig.test.json",

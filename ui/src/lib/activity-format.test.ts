@@ -78,6 +78,13 @@ describe("activity formatting", () => {
     expect(formatIssueActivityAction("issue.monitor_recovery_issue_created")).toBe("created a monitor recovery issue");
   });
 
+  it("names an AI connection pool failover and failback in plain words", () => {
+    expect(formatActivityVerb("ai_connection.pool_failover")).toBe("moved to another AI account at a usage limit on");
+    expect(formatActivityVerb("ai_connection.pool_failback")).toBe("returned to the first AI account after a usage limit reset on");
+    expect(formatIssueActivityAction("ai_connection.pool_failover")).toBe("moved this task to another AI account at a usage limit");
+    expect(formatIssueActivityAction("ai_connection.pool_failback")).toBe("returned this task to its first AI account after the usage limit reset");
+  });
+
   it("labels each queued-comment queue mutation", () => {
     expect(formatActivityVerb("issue.queued_comment_edited")).toBe("edited a queued comment on");
     expect(formatActivityVerb("issue.queued_comments_reordered")).toBe("reordered queued comments on");

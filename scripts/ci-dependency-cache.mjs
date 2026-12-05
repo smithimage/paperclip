@@ -62,6 +62,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ...workspaces.map((workspace) => path.relative(root, workspace.path).split(path.sep).join('/') || '.'),
     ...readPluginsUnder(path.join(root, 'packages/plugins/sandbox-providers')).map((directory) => path.relative(root, directory).split(path.sep).join('/')),
     'packages/plugins/examples/plugin-orchestration-smoke-example',
+    'packages/plugins/examples/plugin-ai-connection-failover-router',
   ];
   const plan = cachePlan({
     files,
