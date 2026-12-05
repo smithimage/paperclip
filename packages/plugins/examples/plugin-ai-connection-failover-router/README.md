@@ -35,7 +35,7 @@ or over the pool's threshold, unless the account has usable overage.
 pnpm --dir packages/plugins/examples/plugin-ai-connection-failover-router build
 
 # 2. Install it from its folder
-pnpm paperclipai plugin install ./packages/plugins/examples/plugin-ai-connection-failover-router
+npx paperclipai plugin install ./packages/plugins/examples/plugin-ai-connection-failover-router
 
 # 3. Enable experimental AI connection routing (instance admin)
 curl -X PATCH "$PAPERCLIP_URL/api/instance/settings/experimental" \
