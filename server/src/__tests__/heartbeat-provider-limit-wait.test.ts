@@ -334,7 +334,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
       expect(dispatched.has(finished.id)).toBe(false);
       expect(finished).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait",
         resultJson: { providerLimitWait: { resetReported: true, category: "quota_exhausted", grantId: f.accounts[0].grantId } } });
-      expect(finished.error).toMatch(/^This agent's provider usage limit has a reported reset at .+ Work is held/);
+      expect(finished.error).toMatch(/^The provider usage limit for this agent is expected to reset at .+/);
     }, 60_000);
 
     it("starts a run whose agent now uses a different connected account", async () => {

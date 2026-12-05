@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, agents, aiConnectionPools, aiConnectionTaskPins, issueRecoveryActions, authUsers, closeRegisteredClients, companies, companyMemberships, createDb, heartbeatRuns, issues, plugins } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, aiConnectionPools, aiConnectionTaskPins, issueRecoveryActions, authUsers, closeRegisteredClients, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues, plugins } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import type { AiConnectionPoolMember, AiConnectionRouterRequest } from "@paperclipai/shared";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
@@ -453,6 +453,10 @@ describe("AI connection pool failover: Paperclip Runner usage-limit holds", () =
         aiConnection: { grantId: claude.binding.grantId, connectionId: claude.binding.connectionId, provider: "anthropic", method: "subscription" } },
       resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup", category: "rate_limit",
         message: "You've hit your usage limit.", retryAt: resetAt.toISOString(), retryability: "transient" } } }).returning();
+    // v2026.1202.0 reads a Runner usage limit's reset from the run's settled turn event.
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: run!.id, agentId: agent.id, seq: 1, eventType: "turn.failed", createdAt: finishedAt,
+      payload: { error: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn", category: "rate_limit",
+        message: "You've hit your usage limit.", retryAt: resetAt.toISOString(), retryability: "transient" } } } });
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issue!.id, kind: "active_run_watchdog", status: "active",
       cause: "native_provider_usage_limit", fingerprint: `provider-limit:${run!.id}`, evidence: { runId: run!.id },
       nextAction: `The provider usage limit resets at ${resetAt.toISOString()}.` }).returning();

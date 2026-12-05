@@ -304,7 +304,7 @@ describe("IssueMonitorBanner / IssueMonitorComposerStrip rendering", () => {
     expect(container.textContent).toContain("Pool exhausted");
     expect(container.textContent).toContain("Usage recheck in 1m");
     expect(container.textContent).toContain("Tasks with a selected account keep it while waiting.");
-    expect(container.textContent).toContain("Work resumes when usage permits.");
+    expect(container.textContent).toContain("Work resumes when usage permits or the agent uses a different account.");
     expect(container.textContent).not.toContain("Attempt 1");
     expect(container.querySelector("button")).not.toBeNull();
     flushSync(() => root.unmount());
