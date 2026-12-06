@@ -211,6 +211,17 @@ describe("isClaudeTransientUpstreamError", () => {
     );
   });
 
+  it("classifies the five-hour subscription limit and reads its UTC reset", () => {
+    const now = new Date("2026-12-06T20:30:00.000Z");
+    const errorMessage = "You've hit your 5-hour limit · resets 10:30pm (UTC)";
+
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+    expect(extractClaudeRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
+      "2026-12-06T22:30:00.000Z",
+    );
+  });
+
   it("classifies Anthropic API rate_limit_error and overloaded_error as transient", () => {
     expect(
       isClaudeTransientUpstreamError({

@@ -4,6 +4,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, agents, aiConnectionPools, aiConnectionTaskPins, issueRecoveryActions, authUsers, closeRegisteredClients, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues, plugins } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import type { AiConnectionPoolMember, AiConnectionRouterRequest } from "@paperclipai/shared";
+import { classifyClaudeTerminalSessionFailure } from "@paperclipai/adapter-claude-local/server";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { AiConnectionPoolExhausted, aiConnectionRouterService, legacyRunnerFailoverNote } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -314,13 +315,28 @@ describe("AI connection pool failover: a task's runs", () => {
     const agent = await makeAgent("Run lifecycle", pool.id, claudeLocal());
     const [issue] = await db.insert(issues).values({ companyId, title: "Write the launch notes", description: "Draft the notes for the next release.",
       status: "todo", assigneeAgentId: agent.id, responsibleUserId: "alice", createdByUserId: "alice" }).returning();
-    const resetAt = new Date(Date.now() + 5 * HOUR_MS);
+    const observedAt = new Date();
+    const resetAt = new Date(observedAt.getTime() + 5 * HOUR_MS);
+    resetAt.setUTCSeconds(0, 0);
+    const resetClock = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC", hour: "numeric", minute: "2-digit", hour12: true,
+    }).format(resetAt);
+    const quotaMessage = `You've hit your 5-hour limit · resets ${resetClock} (UTC)`;
     let subscriptionLimited = true;
     const executions: Array<{ runId: string; grantId: string | null; sessionId: string | null }> = [];
     registerServerAdapter({ ...getServerAdapter("claude_local"), execute: async (ctx) => {
       const grantId = await accountOf(ctx.runId);
       executions.push({ runId: ctx.runId, grantId, sessionId: ctx.runtime.sessionId });
-      if (grantId === claude.binding.grantId && subscriptionLimited) return quotaFailure(resetAt);
+      if (grantId === claude.binding.grantId && subscriptionLimited) {
+        const failure = classifyClaudeTerminalSessionFailure({
+          category: "limit", title: "ACP agent reported a terminal limit failure.", details: quotaMessage,
+        }, observedAt);
+        return {
+          exitCode: 1, signal: null, timedOut: false, errorMessage: quotaMessage,
+          errorCode: failure?.errorCode ?? "acpx_turn_failed",
+          ...failure,
+        };
+      }
       return { exitCode: 0, signal: null, timedOut: false, summary: "Finished the task" };
     } });
     const heartbeat = heartbeatService(db, { pluginWorkerManager: worker, runtimeEnv: {} });
