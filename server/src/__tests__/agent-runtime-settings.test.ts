@@ -19,6 +19,27 @@ describe("roster runtime settings patches", () => {
     expect(() => prepareRuntimeSettingsPatch(existing, { runtimeSettings: settings, name: "Unexpected rename" })).toThrow("cannot be combined");
     expect(() => prepareRuntimeSettingsPatch({ ...existing, status: "terminated" }, { runtimeSettings: settings })).toThrow("cannot be updated");
   });
+  it("assigns and unassigns a pool without changing other settings", () => {
+    const poolId = "a747a027-f54a-4a75-96ad-3260079819c5";
+    const binding = { mode: "router", connectionId: poolId } as const;
+    const assign = agentRuntimeSettingsPatchSchema.parse({
+      harness: "codex_local", expected: settings.expected, poolAssignment: { poolId, assigned: true },
+    });
+    const joined = { heartbeat: existing.runtimeConfig.heartbeat, aiConnection: binding };
+    expect(prepareRuntimeSettingsPatch(existing, { runtimeSettings: assign })).toEqual({ runtimeConfig: joined });
+
+    const unassign = agentRuntimeSettingsPatchSchema.parse({
+      ...assign, expected: { ...assign.expected, aiConnection: binding }, poolAssignment: { poolId, assigned: false },
+    });
+    expect(prepareRuntimeSettingsPatch({ ...existing, runtimeConfig: joined }, { runtimeSettings: unassign }))
+      .toEqual({ runtimeConfig: { heartbeat: existing.runtimeConfig.heartbeat } });
+    expect(() => prepareRuntimeSettingsPatch(existing, { runtimeSettings: unassign })).toThrow("connection or model changed");
+    const wrongPool = { ...unassign, poolAssignment: { ...unassign.poolAssignment!, poolId: "96fcd957-faaf-4f4b-8334-4f901608b533" } };
+    expect(() => prepareRuntimeSettingsPatch({ ...existing, runtimeConfig: joined }, { runtimeSettings: wrongPool }))
+      .toThrow("no longer uses this pool");
+    expect(agentRuntimeSettingsPatchSchema.safeParse({ ...assign, model: "new" }).success).toBe(false);
+  });
+
   it("requires an explicit edit and rejects extra fields inside the intent", () => {
     expect(agentRuntimeSettingsPatchSchema.safeParse({ harness: "codex_local", expected: settings.expected }).success).toBe(false);
     expect(agentRuntimeSettingsPatchSchema.safeParse({ ...settings, model: " " }).success).toBe(false);

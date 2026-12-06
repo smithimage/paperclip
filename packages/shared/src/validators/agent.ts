@@ -155,19 +155,21 @@ export const createAgentHireSchema = createAgentSchema.omit({ setupId: true }).e
 
 export type CreateAgentHire = z.infer<typeof createAgentHireSchema>;
 
-// Narrow intent used by roster bulk edits. The server merges only these fields
+// Narrow intent used by roster bulk edits and pool assignment. The server merges only these fields
 // into the latest configuration and rejects stale previews.
 export const agentRuntimeSettingsPatchSchema = z.object({
   harness: z.string().min(1),
   model: z.string().trim().min(1).max(512).optional(),
   aiConnection: aiConnectionBindingSchema.optional(),
+  poolAssignment: z.object({ poolId: z.string().uuid(), assigned: z.boolean() }).strict().optional(),
   expected: z.object({
     model: z.string().nullable(),
     aiConnection: aiConnectionBindingSchema.nullable(),
   }).strict(),
-}).strict().refine(value => value.model !== undefined || value.aiConnection !== undefined, {
-  message: "Choose a connection or default model to change",
-});
+}).strict().refine(value => {
+  const hasRuntimeEdit = value.model !== undefined || value.aiConnection !== undefined;
+  return value.poolAssignment ? !hasRuntimeEdit : hasRuntimeEdit;
+}, { message: "Choose a pool assignment or connection and model changes" });
 export type AgentRuntimeSettingsPatch = z.infer<typeof agentRuntimeSettingsPatchSchema>;
 
 export const updateAgentSchema = objectWithoutDefaults(

@@ -24,6 +24,13 @@ not probe usage. Usage-aware selection has a shared 15-second probe budget,
 Concurrent starts share an in-flight probe for the same grant and credential
 freshness. Each caller retains its selection deadline.
 
+From a saved pool, open **Used by → Manage agents** to select which agents
+use it. Changes use the ordinary agent configuration permissions and recheck
+whether each added agent can use a pool member. An agent has one configured AI
+connection. Selecting it replaces that connection. Removing it from the pool
+returns it to the authentication configured for its harness. The agent's
+harness and default model stay the same.
+
 One cursor spans all agents in a pool. An allocation transaction locks the
 cursor, checks config and cursor revisions, rechecks authorization, and writes
 the task pin and cursor advance together. Pins use company, pool, agent and the
