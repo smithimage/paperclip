@@ -20,6 +20,7 @@ import express from "express";
 import request from "supertest";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { aiConnectionRoutes } from "../routes/ai-connections.js";
+import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { heartbeatService, buildEffectiveRunSessionConfigMetadata, resolveTaskSessionConfigFreshness } from "../services/heartbeat.js";
 import { connectionIntentService } from "../services/connection-intents.js";
@@ -102,6 +103,34 @@ describe("durable, authorized connection routing", () => {
       expect(await service().catalog()).toEqual([]);
     } finally { await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, pluginId)); }
   });
+  it("updates agent pool membership through the guarded runtime settings endpoint", async () => {
+    const pool = await makePool();
+    const [agent] = await db.insert(agents).values({ companyId, name: "Pool member", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, runtimeConfig: { heartbeat: { intervalSec: 900 } } }).returning();
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId: "alice", source: "local_implicit", companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "owner" }] } as typeof req.actor;
+      next();
+    });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const binding = { mode: "router", connectionId: pool.id };
+    const settings = { harness: "codex_local", expected: { model: "gpt-5.6-sol", aiConnection: null },
+      poolAssignment: { poolId: pool.id, assigned: true } };
+    const patch = (runtimeSettings: unknown) => request(app).patch(`/api/agents/${agent!.id}`).send({ runtimeSettings });
+
+    const joined = await patch(settings);
+    expect(joined.status, JSON.stringify(joined.body)).toBe(200);
+    expect(joined.body.runtimeConfig).toEqual({ heartbeat: { intervalSec: 900 }, aiConnection: binding });
+    expect((await patch(settings)).status).toBe(409);
+
+    const left = await patch({ ...settings, expected: { ...settings.expected, aiConnection: binding },
+      poolAssignment: { ...settings.poolAssignment, assigned: false } });
+    expect(left.status, JSON.stringify(left.body)).toBe(200);
+    expect(left.body.runtimeConfig).toEqual({ heartbeat: { intervalSec: 900 } });
+    expect(left.body.adapterConfig.model).toBe("gpt-5.6-sol");
+  });
+
   it("native connector removal retains durable pins and ordinary updates cannot bypass pool revisions", async () => {
     const pool = await makePool(); const selected = await resolve(pool.id, "catalog-removal");
     const app = express(); app.use(express.json());
