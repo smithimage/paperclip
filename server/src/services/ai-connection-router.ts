@@ -1,11 +1,12 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
-import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolAccountsOutsideHarness, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterFailover, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
+import { agents, aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
+import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolAccountsOutsideHarness, aiConnectionPoolConfigSchema, aiConnectionMetadataSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterFailover, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
 import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
 import { models as grokModels, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
+import { aiApiKeySupportsModel } from "./ai-api-key-test.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { logActivity } from "./activity-log.js";
@@ -342,6 +343,42 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       const outsideHarness = aiConnectionPoolAccountsOutsideHarness(pool, input.adapterType);
       const notes = outsideHarness > 0 ? [...candidate.notes, legacyRunnerFailoverNote(outsideHarness)] : candidate.notes;
       const selected: AiConnectionRouterSelection = { poolId: row.id, memberId: candidate.member.id, binding: candidate.member.binding, runtimeConfig: candidate.runtimeConfig, notes };
+      if (typeof input.overrides?.model !== "string" && (plan === "failover" || (plan === "pinned" && pin?.selection.failover))) {
+        const [agent] = await db.select({ config: agents.adapterConfig }).from(agents)
+          .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+        const model = agent?.config.model;
+        // A pinned task reuses the result of its fallback model check. Reprobing
+        // could switch models within the same session if the catalog is briefly unavailable.
+        if (typeof model === "string" && model !== selected.runtimeConfig.model
+          && (plan === "failover" || model === pin?.selection.runtimeConfig.model)) {
+          const preferred = poolMemberRuntimeConfig(candidate.member, input.adapterType, { ...input.overrides, model });
+          if (preferred.config.model === model) {
+            let available = plan === "pinned";
+            if (plan === "failover") {
+              const account = await validateSelection({ ...selected, runtimeConfig: preferred.config });
+              const metadata = aiConnectionMetadataSchema.parse(account.connection.config.ai);
+              if (metadata.routing) {
+                available = metadata.routing.models.some((entry) => entry.id === model);
+              } else if (metadata.method === "api_key") {
+                const connections = aiConnectionService(db);
+                available = await connections.credential(account, 0, {
+                  actorType: "agent", actorId: input.agentId, responsibleUserId: input.userId,
+                  heartbeatRunId: input.runId, issueId: input.issueId,
+                }).then(key => aiApiKeySupportsModel(metadata.provider, key, model)).catch(() => false);
+              } else {
+                // Subscription bindings use the qualified harness's model catalog.
+                available = true;
+              }
+            }
+            if (available) {
+              selected.runtimeConfig = preferred.config;
+              selected.notes = outsideHarness > 0 ? [...preferred.notes, legacyRunnerFailoverNote(outsideHarness)] : preferred.notes;
+            } else {
+              selected.notes = [...notes, "Agent model could not be verified for this account; using its pool default."];
+            }
+          }
+        }
+      }
       if (plan === "pinned") return { ...selected, ...(pin!.selection.failover ? { failover: pin!.selection.failover } : {}) };
       type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
       const assertStillRoutable = async (tx: Tx) => {

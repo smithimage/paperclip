@@ -85,6 +85,14 @@ changes. With it, the host can move a pin, under these rules:
   `failover: { kind, homeMemberId, fromMemberId }` and no `pinnedMemberId`.
   Every candidate passed the ordinary authorization for the task's responsible
   user and agent. A task never moves to an account that user may not use.
+- **Model preference.** When a task moves to a fallback account, an explicit
+  task model override takes priority. Otherwise the router prefers the agent's
+  configured model if the destination harness and account support it. Direct API
+  keys use the provider's model catalog, routed accounts use their configured
+  catalog, and subscriptions use the harness catalog. If the preferred model is
+  unavailable or its availability check fails, the fallback account uses its
+  configured pool model. The selected model follows the task while it stays on
+  that fallback. Initial allocation and failback use the ordinary pool profile.
 - **Stickiness.** The pin records the member the task started on (its home) in
   `selection.failover`. The task stays on its new member while the home member
   is limited, and returns to the home member at the first run that starts after

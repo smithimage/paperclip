@@ -161,6 +161,53 @@ describe("AI connection pool failover: account selection", () => {
     ]);
   });
 
+  it.each([
+    { status: 200, expected: "claude-fable-5-2" },
+    { status: 404, expected: "claude-sonnet-5" },
+  ])("selects $expected after the fallback account's model lookup returns $status", async ({ status, expected }) => {
+    const pool = await makePool({ members: [claude, claudeApiKey, codex] });
+    const agent = await makeAgent("Prefers Fable", pool.id, {
+      adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-fable-5-2" },
+    });
+    const lookup = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status }));
+    try {
+      expect(await resolveFor(agent.id, pool.id, "task")).toMatchObject({ memberId: claude.id, runtimeConfig: { model: claude.profile.model } });
+      expect(lookup).not.toHaveBeenCalled();
+      const limited = await usageLimit(agent.id, claude, new Date(Date.now() + HOUR_MS));
+
+      expect(await resolveFor(agent.id, pool.id, "task")).toMatchObject({
+        memberId: claudeApiKey.id, runtimeConfig: { model: expected }, transition: { kind: "failover" },
+      });
+      expect(lookup).toHaveBeenCalledExactlyOnceWith("https://api.anthropic.com/v1/models/claude-fable-5-2", expect.objectContaining({
+        headers: { "x-api-key": "fixture-claude-api", "anthropic-version": "2023-06-01" },
+        redirect: "error",
+      }));
+      expect(await resolveFor(agent.id, pool.id, "task")).toMatchObject({ memberId: claudeApiKey.id, runtimeConfig: { model: expected } });
+      expect(lookup).toHaveBeenCalledTimes(1);
+
+      await endLimit(limited.id);
+      expect(await resolveFor(agent.id, pool.id, "task")).toMatchObject({
+        memberId: claude.id, runtimeConfig: { model: claude.profile.model }, transition: { kind: "failback" },
+      });
+    } finally { lookup.mockRestore(); }
+  });
+
+  it("lets a task model override take priority over the agent model on fallback", async () => {
+    const pool = await makePool({ members: [claude, claudeApiKey] });
+    const agent = await makeAgent("Task chooses Opus", pool.id, {
+      adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-fable-5-2" },
+    });
+    await resolveFor(agent.id, pool.id, "task");
+    await usageLimit(agent.id, claude, new Date(Date.now() + HOUR_MS));
+    const lookup = vi.spyOn(globalThis, "fetch");
+    try {
+      expect(await service().resolve({ companyId, poolId: pool.id, agentId: agent.id, userId: "alice",
+        adapterType: "paperclip_runner", taskKey: "task", overrides: { model: "claude-opus-5-5" },
+      })).toMatchObject({ memberId: claudeApiKey.id, runtimeConfig: { model: "claude-opus-5-5" }, transition: { kind: "failover" } });
+      expect(lookup).not.toHaveBeenCalled();
+    } finally { lookup.mockRestore(); }
+  });
+
   it("is bidirectional: the order of the pool decides the direction, not the provider", async () => {
     const pool = await makePool({ members: [codex, claude] });
     const agent = await makeAgent("Codex first");
