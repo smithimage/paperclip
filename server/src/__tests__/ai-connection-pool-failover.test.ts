@@ -15,6 +15,7 @@ import { createPoolFailover } from "../services/heartbeat/pool-failover.js";
 import { getServerAdapter, registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
+import { acpxProviderFailure } from "../../../packages/paperclip-runner/src/drivers/acpx/provider-failure.js";
 import { routeOrderedFailover } from "../../../packages/plugins/examples/plugin-ai-connection-failover-router/src/policy.js";
 import manifest from "../../../packages/plugins/examples/plugin-ai-connection-failover-router/src/manifest.js";
 
@@ -454,7 +455,16 @@ describe("AI connection pool failover: a task's runs", () => {
 describe("AI connection pool failover: Paperclip Runner usage-limit holds", () => {
   // A Runner run that a usage limit ends leaves a hold that asks for the task's
   // Retry at the reset. These rows are what the Runner executor saves for it.
-  async function limitedRunnerTask(resetAt: Date) {
+  async function limitedRunnerTask() {
+    const resetAt = new Date(Date.now() + 5 * HOUR_MS);
+    resetAt.setUTCSeconds(0, 0);
+    const resetClock = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC", hour: "numeric", minute: "2-digit", hour12: true,
+    }).format(resetAt);
+    const providerFailure = acpxProviderFailure(
+      new Error("ACP agent reported a terminal limit failure."), "claude", "turn", {}, true,
+      { category: "limit", title: "You've hit your 5-hour limit · resets " + resetClock + " (UTC)" },
+    );
     const pool = await makePool();
     const agent = await makeAgent(`Runner ${randomUUID().slice(0, 8)}`, pool.id);
     const [issue] = await db.insert(issues).values({ companyId, title: "Runner task", status: "blocked", assigneeAgentId: agent.id, responsibleUserId: "alice", createdByUserId: "alice" }).returning();
@@ -467,23 +477,21 @@ describe("AI connection pool failover: Paperclip Runner usage-limit holds", () =
       startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt,
       contextSnapshot: { issueId: issue!.id, responsibleUserId: "alice", aiRouterTaskKey: issue!.id, aiRouterSelection: selection,
         aiConnection: { grantId: claude.binding.grantId, connectionId: claude.binding.connectionId, provider: "anthropic", method: "subscription" } },
-      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup", category: "rate_limit",
-        message: "You've hit your usage limit.", retryAt: resetAt.toISOString(), retryability: "transient" } } }).returning();
+      resultJson: { providerFailure } }).returning();
     // v2026.1202.0 reads a Runner usage limit's reset from the run's settled turn event.
     await db.insert(heartbeatRunEvents).values({ companyId, runId: run!.id, agentId: agent.id, seq: 1, eventType: "turn.failed", createdAt: finishedAt,
-      payload: { error: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn", category: "rate_limit",
-        message: "You've hit your usage limit.", retryAt: resetAt.toISOString(), retryability: "transient" } } } });
+      payload: { status: "failed", error: { providerFailure } } });
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issue!.id, kind: "active_run_watchdog", status: "active",
       cause: "native_provider_usage_limit", fingerprint: `provider-limit:${run!.id}`, evidence: { runId: run!.id },
       nextAction: `The provider usage limit resets at ${resetAt.toISOString()}.` }).returning();
     const poolFailover = createPoolFailover(db, { pluginWorkerManager: worker,
       scheduleBoundedRetryForRun: async () => ({ outcome: "not_scheduled" }), appendRunEvent: async () => undefined }).outlookForRun;
-    return { agent, issue: issue!, run: run!, hold: hold!, resolveTask, poolFailover };
+    return { agent, issue: issue!, run: run!, hold: hold!, resolveTask, poolFailover, resetAt };
   }
 
   it("waits for the reset when the pool cannot help, exactly as without failover", async () => {
-    const resetAt = new Date(Date.now() + 5 * HOUR_MS);
-    const task = await limitedRunnerTask(resetAt);
+    const task = await limitedRunnerTask();
+    const { resetAt } = task;
     expect(await requestProviderLimitResumeRetry(db, { companyId, actionId: task.hold.id })).toEqual({ requested: false, waitUntil: resetAt });
     // A failed outlook read never changes the wait.
     expect(await requestProviderLimitResumeRetry(db, { companyId, actionId: task.hold.id, poolFailover: async () => { throw new Error("outlook unavailable"); } }))
@@ -496,8 +504,8 @@ describe("AI connection pool failover: Paperclip Runner usage-limit holds", () =
   });
 
   it("asks for the Retry at once when another account can take the task: Claude continues on Codex", async () => {
-    const resetAt = new Date(Date.now() + 5 * HOUR_MS);
-    const task = await limitedRunnerTask(resetAt);
+    const task = await limitedRunnerTask();
+    const { resetAt } = task;
     const outcome = await requestProviderLimitResumeRetry(db, { companyId, actionId: task.hold.id, poolFailover: task.poolFailover });
     expect(outcome).toMatchObject({ requested: true });
     const [request] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, task.agent.id)));
