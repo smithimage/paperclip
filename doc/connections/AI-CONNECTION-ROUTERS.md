@@ -111,8 +111,12 @@ changes. With it, the host can move a pin, under these rules:
   reset among the permitted members.
 - **Retry timing.** A run that a usage limit ends retries at once when another
   member can take the task, and at the earliest reset when none can. A Paperclip
-  Runner usage-limit hold asks for the task's Retry on the same schedule. Other
-  failures keep their ordinary retry.
+  Runner usage-limit hold asks for the task's Retry on the same schedule, even
+  if its admitted run was checking an already blocked task. This also covers
+  recent pool quota terminals saved as generic reconciliation holds by the
+  earlier implementation. The Retry retains the task and previous run and
+  checks ownership, provider stop and saved workspace evidence before it starts.
+  Other failures keep their ordinary retry.
 - **Handoff.** The new account or harness cannot resume the old session. The
   changed account resets the session through the ordinary fingerprint check, and
   the run starts from the standard fresh-session handoff (request, recent

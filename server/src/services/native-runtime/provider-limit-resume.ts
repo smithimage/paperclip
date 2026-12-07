@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNull, like, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, like, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   heartbeatRunEvents,
@@ -174,9 +174,22 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
 }, now = new Date()): Promise<Outcome> {
   const [action] = await db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
-  if (!action || action.status !== "active" || action.kind !== "active_run_watchdog" || action.cause !== NATIVE_PROVIDER_USAGE_LIMIT
-    || action.evidence?.providerLimitResume) return { requested: false, reason: "not_waiting" };
+  if (!action || action.kind !== "active_run_watchdog" || action.evidence?.providerLimitResume)
+    return { requested: false, reason: "not_waiting" };
   const runId = typeof action.evidence?.runId === "string" ? action.evidence.runId : null;
+  const priorDecision = asRecord(action.evidence?.automaticRecovery);
+  // Older releases stored a quota terminal on a blocked task as a generic
+  // no-replay hold. Offer its same guarded task Retry without reopening or
+  // changing the saved decision on the failed run.
+  const historicalQuota = action.cause === "native_continuation_requires_reconciliation"
+    && action.status === "resolved" && action.outcome === "blocked"
+    && action.createdAt.getTime() > now.getTime() - STALE_RESET_MS
+    && runId !== null && action.fingerprint === `native-continuation:${runId}`
+    && action.evidence?.originalFailureCode === NATIVE_PROVIDER_USAGE_LIMIT
+    && priorDecision.policy === "preserve_without_replay_v1" && priorDecision.runId === runId && priorDecision.replay === "blocked"
+    && !action.evidence?.executionReconciliation && !action.evidence?.explicitUserContinuation;
+  if (!historicalQuota && (action.status !== "active" || action.cause !== NATIVE_PROVIDER_USAGE_LIMIT))
+    return { requested: false, reason: "not_waiting" };
   const [run] = runId ? await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, action.companyId), sql`${heartbeatRuns.id}::text = ${runId}`)) : [];
   const done = async (reason: NotRetriedReason, extra: Record<string, unknown> = {}) => {
@@ -191,6 +204,10 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
   if (run && ["queued", "running"].includes(run.status)) return { requested: false, waitUntil: new Date(now.getTime() + 60_000) };
   if (!run || run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode !== NATIVE_PROVIDER_USAGE_LIMIT)
     return done("source_run_mismatch");
+  if (historicalQuota && (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== action.sourceIssueId)
+    return done("source_run_mismatch");
+  if (historicalQuota && typeof asRecord(run.contextSnapshot?.aiRouterSelection).poolId !== "string")
+    return { requested: false, reason: "not_waiting" };
   const reset = await readNativeUsageLimitReset(db, run);
   if (!reset) return done("reset_unknown");
   // A failover pool continues the task on another account before this account's reset.
@@ -295,10 +312,16 @@ export function registerProviderLimitResumeWork(
       const rows = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId })
         .from(issueRecoveryActions).where(and(
           scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
-          eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.kind, "active_run_watchdog"),
-          eq(issueRecoveryActions.cause, NATIVE_PROVIDER_USAGE_LIMIT),
+          eq(issueRecoveryActions.kind, "active_run_watchdog"),
           sql`${issueRecoveryActions.evidence}->'providerLimitResume' is null`,
-          isNull(issueRecoveryActions.resolvedAt),
+          or(
+            and(eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_USAGE_LIMIT),
+              isNull(issueRecoveryActions.resolvedAt)),
+            and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
+              eq(issueRecoveryActions.cause, "native_continuation_requires_reconciliation"),
+              gt(issueRecoveryActions.createdAt, new Date(Date.now() - STALE_RESET_MS)),
+              sql`${issueRecoveryActions.evidence}->>'originalFailureCode' = ${NATIVE_PROVIDER_USAGE_LIMIT}`),
+          ),
           cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
         )).orderBy(asc(issueRecoveryActions.id)).limit(LOAD_PAGE_SIZE);
       const complete = rows.length < LOAD_PAGE_SIZE;

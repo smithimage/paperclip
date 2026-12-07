@@ -75,6 +75,7 @@ describe("native provider capacity failure persistence", () => {
     payload: Record<string, unknown>;
     replayed?: boolean;
     responsibleUserId?: string | null;
+    alreadyBlocked?: boolean;
   }) {
     const issueId = randomUUID();
     const runId = randomUUID();
@@ -234,6 +235,7 @@ describe("native provider capacity failure persistence", () => {
           expect(appended.disposition).toBe(
             options.replayed ? "duplicate" : "committed",
           );
+          if (options.alreadyBlocked) await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
           // Production reports the provider terminal through the event, not by
           // pattern-matching this exception's arbitrary message.
           throw new Error("provider turn stopped");
@@ -349,6 +351,47 @@ describe("native provider capacity failure persistence", () => {
       },
     };
   }
+
+  it.each([false, true])("retries the same assigned task on pool capacity even after it was blocked (old hold=%s)", async oldHold => {
+    const resetAt = new Date(Date.now() + 2 * 24 * 60 * 60_000);
+    resetAt.setUTCMinutes(0, 0, 0);
+    const userId = `user-${randomUUID()}`;
+    const { runId, issueId } = await failTurn({ payload: weeklyLimit(resetAt), responsibleUserId: userId, alreadyBlocked: !oldHold });
+    const hold = await holdFor(issueId);
+    expect(hold).toMatchObject({ cause: "native_provider_usage_limit", evidence: { runId } });
+
+    if (oldHold) {
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, aiRouterSelection: { poolId: randomUUID() } } })
+        .where(eq(heartbeatRuns.id, runId));
+      // The old release's generic no-replay repair for this quota terminal.
+      await db.update(issueRecoveryActions).set({
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${runId}`,
+        status: "resolved", outcome: "blocked", resolvedAt: new Date(),
+        evidence: { runId, originalFailureCode: "native_provider_usage_limit", automaticRecovery: {
+          policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown",
+        } },
+      }).where(eq(issueRecoveryActions.id, hold.id));
+    }
+    const resume = vi.fn(async () => undefined);
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true });
+    try {
+      const worker = registerProviderLimitResumeWork(db, coordinator, {
+        resume, schedulingSuppressed: async () => false,
+        poolFailover: async run => run.id === runId ? { available: true, nextResetAt: null } : null,
+      }, () => true);
+      await worker.ready;
+      await vi.waitFor(() => expect(resume).toHaveBeenCalledOnce(), { timeout: 5000 });
+      const [receipt] = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.idempotencyKey, `task-retry:provider-limit-reset:${runId}`),
+      ));
+      expect(receipt).toMatchObject({
+        reason: "task_retry", payload: { issueId, taskRetry: { sourceRunId: runId, actorId: userId } },
+      });
+      expect(resume).toHaveBeenCalledWith(companyId, receipt.id);
+      expect((await holdFor(issueId)).evidence.providerLimitResume).toMatchObject({ state: "requested", poolFailover: true });
+    } finally { await coordinator.stop(); }
+  });
 
   it("waits for a reported usage-limit reset and then requests the task's Retry once", async () => {
     const resetAt = new Date(Date.now() + 2 * 24 * 60 * 60_000);
