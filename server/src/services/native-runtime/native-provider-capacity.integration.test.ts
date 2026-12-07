@@ -13,6 +13,8 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issues,
+  issueComments,
+  issueRelations,
   nativeRunFinalizations,
   toolApplications,
   toolConnections,
@@ -39,6 +41,7 @@ import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { PROVIDER_LIMIT_RESUME_KEY_PREFIX, registerProviderLimitResumeWork, requestProviderLimitResumeRetry } from "./provider-limit-resume.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
+import { verifyQuotaRetryDependencyWake } from "./provider-limit-dependency-retry.js";
 
 describe("native provider capacity failure persistence", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -391,6 +394,51 @@ describe("native provider capacity failure persistence", () => {
       expect(resume).toHaveBeenCalledWith(companyId, receipt.id);
       expect((await holdFor(issueId)).evidence.providerLimitResume).toMatchObject({ state: "requested", poolFailover: true });
     } finally { await coordinator.stop(); }
+  });
+
+  it.each(["comment", "stall"])("retains the original dependency exception for a quota Retry of a %s wake", async kind => {
+    const resetAt = new Date(Date.now() + 2 * 24 * 60 * 60_000);
+    resetAt.setUTCMinutes(0, 0, 0);
+    const userId = `user-${randomUUID()}`;
+    const { runId, issueId } = await failTurn({ payload: weeklyLimit(resetAt), responsibleUserId: userId });
+    const [sourceWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand",
+      requestedByActorType: kind === "stall" ? "system" : "user", requestedByActorId: kind === "stall" ? null : userId,
+      reason: kind === "stall" ? "issue_blocker_stalled" : "issue_commented",
+    }).returning();
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Outstanding dependency", status: "blocked" }).returning();
+    const [edge] = await db.insert(issueRelations).values({
+      companyId, type: "blocks", issueId: blocker.id, relatedIssueId: issueId,
+    }).returning();
+    const [stall] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: blocker.id,
+      kind: "active_run_watchdog", status: "active", ownerType: "board", cause: "stalled", fingerprint: randomUUID(),
+      nextAction: "Check the outstanding dependency.",
+    }).returning();
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId,
+      authorType: "user", authorUserId: userId, body: "Check progress on the dependency.",
+    }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: sourceWake.id, contextSnapshot: {
+      issueId, dependencyBlockedInteraction: true,
+      ...(kind === "stall" ? { wakeReason: "issue_blocker_stalled", blockerStall: { stalledIssueId: blocker.id, recoveryAction: { id: stall.id } } }
+        : { wakeReason: "issue_commented", wakeCommentId: comment.id }),
+    } }).where(eq(heartbeatRuns.id, runId));
+    const hold = await holdFor(issueId);
+    const outcome = await requestProviderLimitResumeRetry(db, {
+      companyId, actionId: hold.id, poolFailover: async () => ({ available: true, nextResetAt: null }),
+    });
+    if (!outcome.requested) throw new Error("Expected the quota Retry to have a receipt");
+    const context = { taskRetryRequestId: outcome.requestId };
+    const scope = { companyId, issueId, agentId, context };
+    await expect(verifyQuotaRetryDependencyWake(db, scope)).resolves.toBe(true);
+    await expect(verifyQuotaRetryDependencyWake(db, { ...scope, issueId: blocker.id })).resolves.toBe(false);
+    await expect(verifyQuotaRetryDependencyWake(db, { ...scope, runId: randomUUID() })).resolves.toBe(false);
+    const [successor] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId,
+      status: "queued", invocationSource: "on_demand", triggerDetail: "manual", contextSnapshot: context,
+    }).returning();
+    await db.update(agentWakeupRequests).set({ runId: successor.id }).where(eq(agentWakeupRequests.id, outcome.requestId));
+    await expect(verifyQuotaRetryDependencyWake(db, { ...scope, runId: successor.id })).resolves.toBe(true);
+    if (kind === "stall") await db.delete(issueRelations).where(eq(issueRelations.id, edge.id));
+    else await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
+    await expect(verifyQuotaRetryDependencyWake(db, { ...scope, runId: successor.id })).resolves.toBe(false);
   });
 
   it("waits for a reported usage-limit reset and then requests the task's Retry once", async () => {

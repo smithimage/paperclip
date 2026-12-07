@@ -56,6 +56,7 @@ import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
+import { verifyQuotaRetryDependencyWake } from "../../../services/native-runtime/provider-limit-dependency-retry.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
   issueTreeControlService,
@@ -525,13 +526,16 @@ export function createPostgresRunDispatchAdapter(
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId,
         issueId, agentId: input.agentId, context: input.contextSnapshot });
+    const quotaRetryAdmitted = readiness && !readiness.isDependencyReady
+      && await verifyQuotaRetryDependencyWake(db, { companyId: input.companyId, issueId, agentId: input.agentId,
+        runId: input.runId, context: input.contextSnapshot });
     const preparationWait = input.contextSnapshot.preparationWait;
     const preparationWaitAdmitted = Boolean(readiness && !readiness.isDependencyReady
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && preparationWait && typeof preparationWait === "object" && !Array.isArray(preparationWait)
       && typeof (preparationWait as Record<string, unknown>).kind === "string");
     facts.dependenciesBlocked =
-      readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
+      readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted && !quotaRetryAdmitted
         && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,

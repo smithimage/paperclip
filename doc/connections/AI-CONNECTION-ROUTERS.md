@@ -116,7 +116,9 @@ changes. With it, the host can move a pin, under these rules:
   recent pool quota terminals saved as generic reconciliation holds by the
   earlier implementation. The Retry retains the task and previous run and
   checks ownership, provider stop and saved workspace evidence before it starts.
-  Other failures keep their ordinary retry.
+  A Retry of a dependency-blocked comment or blocker-stall check retains the
+  original bounded interaction only while its comment or stall still verifies.
+  The dependency edges remain in effect. Other failures keep their ordinary retry.
 - **Handoff.** The new account or harness cannot resume the old session. The
   changed account resets the session through the ordinary fingerprint check, and
   the run starts from the standard fresh-session handoff (request, recent

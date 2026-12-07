@@ -1,6 +1,7 @@
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { verifyQuotaRetryDependencyWake } from "../native-runtime/provider-limit-dependency-retry.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
@@ -1178,6 +1179,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (!run.startedAt && !await canStartNewExternalBotWork(agent)) return null;
 
     const context = parseObject(run.contextSnapshot);
+    let quotaRetryBlockers: string[] | null = null;
     const budgetBlock = await budgets.getInvocationBlock(
       run.companyId,
       run.agentId,
@@ -1350,13 +1352,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
           : null,
       });
+      const quotaRetryVerified = unresolvedBlockerCount > 0 && await verifyQuotaRetryDependencyWake(db, {
+        companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, context,
+      });
+      if (quotaRetryVerified) quotaRetryBlockers = readiness?.unresolvedBlockerIssueIds ?? [];
       if (
         unresolvedBlockerCount > 0 &&
         !allowsDependencyBlockedWake(
           context,
           ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
           blockerStallVerified,
-          await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
+          quotaRetryVerified || await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
         )
       ) {
@@ -1891,7 +1897,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await assertAgentRunSlotFree(claimTx, run);
             });
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
-            const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
+            // A Retry queued before the dependency check changed still needs
+            // the bounded interaction context when it claims the run.
+            const quotaInteraction = quotaRetryBlockers && issueId ? { contextSnapshot: {
+              ...parseObject(lockedRun.contextSnapshot), dependencyBlockedInteraction: true,
+              unresolvedBlockerIssueIds: quotaRetryBlockers, unresolvedBlockerCount: quotaRetryBlockers.length,
+              unresolvedBlockerSummaries: await listUnresolvedBlockerSummaries(claimTx, run.companyId, issueId, quotaRetryBlockers),
+            } } : {};
+            const claimedRun = await claimTx.update(heartbeatRuns).set({ ...claimValues, ...quotaInteraction }).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
             await bindClaimedIssueExecution(claimTx as unknown as Db, issueClaim.ownsIssue, claimedRun);
@@ -4452,7 +4465,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
-                issueId: issue.id, agentId, context: enrichedContextSnapshot }),
+                issueId: issue.id, agentId, context: enrichedContextSnapshot })
+                || await verifyQuotaRetryDependencyWake(tx as unknown as Db, {
+                  companyId: issue.companyId, issueId: issue.id, agentId, context: enrichedContextSnapshot,
+                }),
             );
 
           if (blockedInteractionWake) {
