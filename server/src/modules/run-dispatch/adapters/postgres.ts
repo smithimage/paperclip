@@ -57,6 +57,7 @@ import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js"
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
+import { verifyQuotaRetryDependencyWake } from "../../../services/native-runtime/provider-limit-dependency-retry.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
   issueTreeControlService,
@@ -528,6 +529,9 @@ export function createPostgresRunDispatchAdapter(
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId,
         issueId, agentId: input.agentId, context: input.contextSnapshot });
+    const quotaRetryAdmitted = readiness && !readiness.isDependencyReady
+      && await verifyQuotaRetryDependencyWake(db, { companyId: input.companyId, issueId, agentId: input.agentId,
+        runId: input.runId, context: input.contextSnapshot });
     const preparationWait = input.contextSnapshot.preparationWait;
     const preparationWaitAdmitted = Boolean(readiness && !readiness.isDependencyReady
       && input.contextSnapshot.dependencyBlockedInteraction === true
@@ -544,7 +548,7 @@ export function createPostgresRunDispatchAdapter(
       : false;
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
-        && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
+        && !monitorAdmitted && !quotaRetryAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
