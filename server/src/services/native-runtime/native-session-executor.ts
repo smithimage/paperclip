@@ -14115,13 +14115,17 @@ async function executePaperclipNativeSessionAttempt(
         ) {
           terminalRunToReport = updatedRun;
         }
-        const stillOwnsTask =
+        const stillOwnsExecution =
           failureTask?.assigneeAgentId === input.execution.binding.agentId &&
-          ["in_progress", "in_review"].includes(failureTask.status) &&
           (!failureTask.executionRunId ||
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
+        const stillOwnsTask = stillOwnsExecution && ["in_progress", "in_review"].includes(failureTask.status);
+        // A blocked task can have an admitted run (for example a blocker
+        // check). A proven quota terminal still needs the task's Retry owner.
+        const retryBlockedTask = stillOwnsExecution && failureTask.status === "blocked"
+          && !ownershipUnverified && providerLimit?.plan.automatic && !updated.resultId;
         const resumeRefusedSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && sourceFailureCode === "runner_task_admission_rejected"
           ? await materializeNativeResumeRefusedContinuation({ tx: tx as unknown as Db,
@@ -14139,7 +14143,7 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (
           !ownershipUnverified &&
-          stillOwnsTask &&
+          (stillOwnsTask || retryBlockedTask) &&
           phase === "terminal_failure"
         ) {
           await notifyNativeStatusReassessment(tx, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId });
@@ -14148,7 +14152,7 @@ async function executePaperclipNativeSessionAttempt(
             .set({ executionRunId: null, checkoutRunId: null, updatedAt: now })
             .where(eq(issues.id, input.execution.binding.issueId));
         }
-        if (!stillOwnsTask) return;
+        if (!stillOwnsTask && !retryBlockedTask) return;
         if (resumeRefusedSuccessor) {
           await tx.update(nativeRunFinalizations).set({
             failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({
@@ -14160,7 +14164,7 @@ async function executePaperclipNativeSessionAttempt(
         // The hold's reset deadline belongs to the provider-limit owner.
         if (providerLimit?.plan.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitResume,
           JSON.stringify({ companyId: input.execution.binding.companyId }));
-        await issueRecoveryActionService(
+        const action = await issueRecoveryActionService(
           tx as unknown as Db,
         ).upsertSourceScoped({
           companyId: input.execution.binding.companyId,
@@ -14169,6 +14173,7 @@ async function executePaperclipNativeSessionAttempt(
           ownerType: recoveryProjection.recoveryActionOwnerType,
           ownerAgentId: recoveryProjection.recoveryActionOwnerAgentId,
           returnOwnerAgentId: input.execution.binding.agentId,
+          ...(retryBlockedTask ? { createOnly: true } : {}),
           cause: recoveryProjection.recoveryActionCause,
           fingerprint: createHash("sha256")
             .update(`${input.execution.binding.runId}:${failureCode}`)
@@ -14254,6 +14259,11 @@ async function executePaperclipNativeSessionAttempt(
           supersedeOnIdentityChange:
             recoveryProjection.supersedeOnIdentityChange,
         });
+        if (providerLimit?.plan.automatic && action.cause === "native_provider_usage_limit"
+          && action.evidence?.runId === input.execution.binding.runId) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitResume,
+            JSON.stringify({ companyId: input.execution.binding.companyId }));
+        }
       })).catch(async (failure: unknown) => {
         // Emit after rollback so the diagnostic sink cannot deadlock on the
         // coordinator transaction. Reporting failure cannot change fencing.
