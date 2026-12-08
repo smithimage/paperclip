@@ -79,6 +79,7 @@ describe("native provider capacity failure persistence", () => {
     replayed?: boolean;
     responsibleUserId?: string | null;
     alreadyBlocked?: boolean;
+    poolId?: string;
   }) {
     const issueId = randomUUID();
     const runId = randomUUID();
@@ -104,7 +105,7 @@ describe("native provider capacity failure persistence", () => {
         nativeIssueId: issueId,
         invocationSource: "assignment",
         triggerDetail: "system",
-        contextSnapshot: { issueId },
+        contextSnapshot: { issueId, ...(options.poolId ? { aiRouterSelection: { poolId: options.poolId } } : {}) },
         responsibleUserId: options.responsibleUserId ?? null,
       })
       .returning();
@@ -355,11 +356,17 @@ describe("native provider capacity failure persistence", () => {
     };
   }
 
-  it.each([false, true])("retries the same assigned task on pool capacity even after it was blocked (old hold=%s)", async oldHold => {
+  it.each([
+    { oldHold: false, hasReset: true },
+    { oldHold: true, hasReset: true },
+    { oldHold: false, hasReset: false },
+  ])("retries the same blocked task on pool capacity (old hold=$oldHold, reset reported=$hasReset)", async ({ oldHold, hasReset }) => {
     const resetAt = new Date(Date.now() + 2 * 24 * 60 * 60_000);
     resetAt.setUTCMinutes(0, 0, 0);
     const userId = `user-${randomUUID()}`;
-    const { runId, issueId } = await failTurn({ payload: weeklyLimit(resetAt), responsibleUserId: userId, alreadyBlocked: !oldHold });
+    const payload = weeklyLimit(resetAt);
+    if (!hasReset) payload.error.providerFailure.message = "ACP agent reported a terminal limit failure.\nCredit balance is too low";
+    const { runId, issueId } = await failTurn({ payload, responsibleUserId: userId, alreadyBlocked: !oldHold, poolId: randomUUID() });
     const hold = await holdFor(issueId);
     expect(hold).toMatchObject({ cause: "native_provider_usage_limit", evidence: { runId } });
 
@@ -392,7 +399,9 @@ describe("native provider capacity failure persistence", () => {
         reason: "task_retry", payload: { issueId, taskRetry: { sourceRunId: runId, actorId: userId } },
       });
       expect(resume).toHaveBeenCalledWith(companyId, receipt.id);
-      expect((await holdFor(issueId)).evidence.providerLimitResume).toMatchObject({ state: "requested", poolFailover: true });
+      const evidence = (await holdFor(issueId)).evidence.providerLimitResume;
+      expect(evidence).toMatchObject({ state: "requested", poolFailover: true });
+      if (!hasReset) expect(evidence).not.toHaveProperty("resetAt");
     } finally { await coordinator.stop(); }
   });
 

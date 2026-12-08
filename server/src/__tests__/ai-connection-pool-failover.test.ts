@@ -192,6 +192,38 @@ describe("AI connection pool failover: account selection", () => {
     } finally { lookup.mockRestore(); }
   });
 
+  it.each(["startup", "turn"] as const)("moves past the Claude API key to Codex when its credits run out during %s", async (phase) => {
+    const pool = await makePool({ members: [claude, claudeApiKey, codex] });
+    const agent = await makeAgent("Three-account failover", pool.id);
+    const resolveTask = () => resolveFor(agent.id, pool.id, "task");
+    expect((await resolveTask()).memberId).toBe(claude.id);
+    await usageLimit(agent.id, claude, new Date(Date.now() + HOUR_MS));
+    const apiSelection = await resolveTask();
+    expect(apiSelection.memberId).toBe(claudeApiKey.id);
+
+    const providerFailure = phase === "startup"
+      ? acpxProviderFailure({ code: -32603, message: "Internal error", data: {
+        details: "API error: 400 Your credit balance is too low to access the Anthropic API.",
+      } }, "claude", phase)
+      : acpxProviderFailure(new Error("ACP agent reported a terminal limit failure."), "claude", phase, {}, true,
+        { category: "limit", title: "Credit balance is too low" });
+    const failed = await recordRun(agent.id, claudeApiKey, {
+      responsibleUserId: "alice",
+      errorCode: phase === "startup" ? "provider_session_open_rejected" : "native_provider_terminal_failed",
+      contextSnapshot: { aiRouterSelection: apiSelection, aiConnection: claudeApiKey.binding },
+      resultJson: { providerFailure },
+    });
+    const failover = createPoolFailover(db, { pluginWorkerManager: worker,
+      scheduleBoundedRetryForRun: async () => ({ outcome: "not_scheduled" }), appendRunEvent: async () => undefined });
+    expect(await failover.outlookForRun(failed, agent)).toMatchObject({ available: true });
+    expect(await resolveTask()).toMatchObject({
+      memberId: codex.id, binding: { provider: "openai" }, runtimeConfig: { provider: "codex", model: codex.profile.model },
+      transition: { kind: "failover", fromMemberId: claudeApiKey.id, toMemberId: codex.id },
+      failover: { homeMemberId: claude.id },
+    });
+    expect((await resolveTask()).memberId).toBe(codex.id);
+  });
+
   it("lets a task model override take priority over the agent model on fallback", async () => {
     const pool = await makePool({ members: [claude, claudeApiKey] });
     const agent = await makeAgent("Task chooses Opus", pool.id, {

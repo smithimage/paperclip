@@ -29,6 +29,8 @@ const CATEGORIES = new Map<string, ProviderFailure["category"]>([
 ]);
 // ACP reserves this JSON-RPC code for "Authentication required".
 const ACP_AUTH_REQUIRED = -32000;
+// Claude sends this billing rejection as HTTP 400 or as an AIR limit title.
+const CLAUDE_INSUFFICIENT_API_CREDIT = /^(?:API error: 400\s+)?(?:Your )?credit balance is too low\b/i;
 
 /** The typed AIR session failure ACPX reports beside its generic terminal error. */
 export type AcpxTerminalSessionFailure = { category: string; title?: string; details?: string };
@@ -118,10 +120,15 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
   const status = data.status ?? data.statusCode ?? detail.status
     ?? (agent === "claude" ? Number(/^API error: (\d{3})\b/.exec(message)?.[1]) : undefined);
   const code = detail.type ?? detail.code ?? data.errorType ?? data.errorKind;
-  const category = (typeof code === "string" ? CATEGORIES.get(code) : undefined)
-    ?? (acp?.code === ACP_AUTH_REQUIRED ? "authentication" : undefined)
-    ?? sessionLimitCategory(sessionFailure)
-    ?? sessionModelCategory(agent, sessionFailure);
+  const typedCategory = (typeof code === "string" ? CATEGORIES.get(code) : undefined)
+    ?? (acp?.code === ACP_AUTH_REQUIRED ? "authentication" : undefined);
+  const insufficientCredit = agent === "claude" && (
+    (sessionFailure?.category === "limit" && CLAUDE_INSUFFICIENT_API_CREDIT.test(title))
+    || (status === 400 && typeof ownText === "string" && CLAUDE_INSUFFICIENT_API_CREDIT.test(ownText.trim()))
+  );
+  const category = insufficientCredit && (typedCategory === undefined || typedCategory === "invalid_request")
+    ? "quota_exhausted"
+    : typedCategory ?? sessionLimitCategory(sessionFailure) ?? sessionModelCategory(agent, sessionFailure);
   return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
     phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });
 }

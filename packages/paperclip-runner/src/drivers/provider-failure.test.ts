@@ -56,6 +56,32 @@ describe("provider failure boundary", () => {
     expect(acpxProviderFailure(new Error(""), "claude", "startup", {}, true)).toBeNull();
   });
 
+  it("classifies Claude's HTTP 400 credit rejection during session startup", () => {
+    const message = "API error: 400 Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits · model not changed";
+    const rejection = { code: -32603, message: "Internal error", data: { details: message } };
+    expect(acpxProviderFailure(rejection, "claude", "startup")).toMatchObject({
+      provider: "anthropic", phase: "startup", category: "quota_exhausted", httpStatus: 400, retryability: "requires_action",
+    });
+    const creditMessage = "Your credit balance is too low to access the Anthropic API.";
+    expect(acpxProviderFailure({ ...rejection, data: { status: 400,
+      error: { type: "invalid_request_error", message: creditMessage } } }, "claude", "startup"))
+      .toMatchObject({ category: "quota_exhausted", providerCode: "invalid_request_error", httpStatus: 400 });
+    expect(acpxProviderFailure({ ...rejection, data: { details: "API error: 400 Invalid request" } }, "claude", "startup")?.category)
+      .toBe("unknown");
+  });
+
+  it("classifies low credit in a typed Claude turn failure only", () => {
+    const failed = { status: "failed", error: { code: "RUNTIME", message: "ACP agent reported a terminal limit failure." } };
+    const title = "Credit balance is too low";
+    expect(acpxTerminalResult(failed, "claude", {}, { category: "limit", title })).toMatchObject({
+      error: { providerFailure: { provider: "anthropic", phase: "turn", category: "quota_exhausted", retryability: "requires_action" } },
+    });
+    expect(acpxTerminalResult(failed, "claude", {}, { category: "request", title }))
+      .toMatchObject({ error: { providerFailure: { category: "unknown" } } });
+    expect(acpxTerminalResult(failed, "codex", {}, { category: "limit", title }))
+      .toMatchObject({ error: { providerFailure: { category: "unknown" } } });
+  });
+
   it("keeps a typed ACP session limit's provider title and classifies an exhausted allowance", () => {
     const generic = "ACP agent reported a terminal limit failure.";
     const failed = { status: "failed", error: { code: "RUNTIME", message: generic } };

@@ -41,6 +41,7 @@ import { environmentRunnerIngressErrorData, JsonRpcCallError, PluginEnvironmentR
 import { accountRunCost } from "../run-cost-accounting.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { agentProviderLimitCooldown } from "./native-startup-retry.js";
+import { requestProviderLimitResumeRetry } from "./provider-limit-resume.js";
 import { resolveLocalRuntimeApiUrl, runtimeApiInternals } from "../../runtime-api.js";
 
 type SessionOpenStatus = "failed" | "rejected" | "indeterminate";
@@ -994,6 +995,27 @@ describe("native provider startup retry", () => {
       backoffWindow(startupResetAt, 1)[0],
     );
     expect(state.issue.status).toBe("in_progress");
+  });
+
+  it.each([true, false])("stops retrying the same account after a startup billing rejection (fallback available=%s)", async (available) => {
+    const seeded = await seedRun(await createAgent());
+    const responsibleUserId = `user-${randomUUID()}`;
+    await db.update(heartbeatRuns).set({ responsibleUserId, contextSnapshot: {
+      issueId: seeded.issueId, aiRouterSelection: { poolId: randomUUID() },
+    } }).where(eq(heartbeatRuns.id, seeded.runId));
+    const providerFailure = limitFailure({ phase: "startup", category: "quota_exhausted", retryability: "requires_action",
+      httpStatus: 400, message: "API error: 400 Your credit balance is too low to access the Anthropic API." });
+
+    await failStartup(seeded, sessionOpenFailure({ providerFailure }));
+    const state = await read(seeded);
+    expect(state.coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+    expect(state.run).toMatchObject({ status: "failed", errorCode: "native_provider_usage_limit", resultJson: { providerFailure } });
+    expect(state.action).toMatchObject({ cause: "native_provider_usage_limit", evidence: { recoveryMode: "bootstrap_retry" } });
+
+    const outcome = await requestProviderLimitResumeRetry(db, { companyId, actionId: state.action!.id,
+      poolFailover: async () => ({ available, nextResetAt: null }) });
+    if (available) expect(outcome).toMatchObject({ requested: true });
+    else expect(outcome).toEqual({ requested: false, reason: "reset_unknown" });
   });
 
   it("reads the reset clock from an ACP terminal limit failure's provider wording", async () => {

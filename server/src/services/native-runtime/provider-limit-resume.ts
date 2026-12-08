@@ -7,7 +7,7 @@ import {
   issues,
   type Db,
 } from "@paperclipai/db";
-import { readProviderFailure } from "@paperclipai/shared";
+import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -63,17 +63,11 @@ export type ProviderLimitReset = {
   estimated?: true;
 };
 
-/**
- * When the provider said the usage limit resets, from the run's own durable
- * events. Null unless the last turn event is a provider-observed settlement
- * reporting an exhausted allowance with a reset after it. A rate limit that
- * names no reset (Claude's "try again later") waits the default cooldown, the
- * same wait that holds the agent's new work, so the task is not stranded.
- */
-export async function readNativeUsageLimitReset(
+/** A committed turn can prove the account ran out even without a reset time. */
+async function readNativeUsageLimitSettlement(
   db: Pick<Db, "select">,
   run: { id: string; companyId: string },
-): Promise<ProviderLimitReset | null> {
+) {
   const [lastTurn] = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload,
     createdAt: heartbeatRunEvents.createdAt })
     .from(heartbeatRunEvents).where(and(
@@ -84,7 +78,10 @@ export async function readNativeUsageLimitReset(
   if (!lastTurn || lastTurn.eventType !== "turn.failed" || !isProvenTurnSettlement(lastTurn)) return null;
   const failure = providerFailureOf(lastTurn.payload);
   if (!failure || !LIMIT_CATEGORIES.includes(failure.category)) return null;
-  const observedAt = lastTurn.createdAt;
+  return { failure, observedAt: lastTurn.createdAt };
+}
+
+function providerLimitReset(failure: ProviderFailure, observedAt: Date): ProviderLimitReset | null {
   const typed = failure.retryAt ? new Date(failure.retryAt) : null;
   const reported = typed && Number.isFinite(typed.getTime()) ? typed : parseProviderQuotaClockReset(failure.message, observedAt);
   // An exhausted allowance without a reset still needs a person; a rate limit passes by itself.
@@ -113,7 +110,8 @@ export type ProviderLimitResumePlan =
 export async function planProviderLimitResume(db: Pick<Db, "select">, runId: string): Promise<ProviderLimitResumePlan> {
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run) return { automatic: false, resetAt: null };
-  const reset = await readNativeUsageLimitReset(db, run);
+  const settlement = await readNativeUsageLimitSettlement(db, run);
+  const reset = settlement ? providerLimitReset(settlement.failure, settlement.observedAt) : null;
   if (!reset) return { automatic: false, resetAt: null };
   // A reset beyond the bounded wait is still reported; only the automatic Retry is bounded.
   const actorId = reset.withinAutomaticWait ? await accountableUser(db, run) : null;
@@ -208,15 +206,25 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
     return done("source_run_mismatch");
   if (historicalQuota && typeof asRecord(run.contextSnapshot?.aiRouterSelection).poolId !== "string")
     return { requested: false, reason: "not_waiting" };
-  const reset = await readNativeUsageLimitReset(db, run);
-  if (!reset) return done("reset_unknown");
-  // A failover pool continues the task on another account before this account's reset.
-  const failover = reset.resetAt.getTime() > now.getTime() && input.poolFailover
+  const settlement = await readNativeUsageLimitSettlement(db, run);
+  const startupFailure = readProviderFailure(run.resultJson?.providerFailure);
+  // The startup executor only sets bootstrap_retry when durable run state
+  // proves no provider work began. It stores the typed rejection on that run.
+  const startupObservedAt = action.evidence?.recoveryMode === "bootstrap_retry"
+    && startupFailure?.phase === "startup" && startupFailure.category === "quota_exhausted"
+    ? run.finishedAt : null;
+  const reset = settlement ? providerLimitReset(settlement.failure, settlement.observedAt) : null;
+  const observedAt = settlement?.observedAt ?? startupObservedAt;
+  const canCheckPool = reset ? reset.resetAt.getTime() > now.getTime()
+    : observedAt && now.getTime() - observedAt.getTime() <= STALE_RESET_MS;
+  // A different account can already be available when billing must be restored by hand.
+  const failover = canCheckPool && input.poolFailover
     ? await input.poolFailover(run).catch((error: unknown) => {
       logger.warn({ err: error, runId: run.id }, "pool failover outlook failed; waiting for the reset");
       return null;
     }) : null;
-  if (!failover?.available && !reset.withinAutomaticWait) {
+  if (!failover?.available && !reset) return done("reset_unknown");
+  if (!failover?.available && reset && !reset.withinAutomaticWait) {
     // Too far out to wait by itself: the hold names the reset and leaves the
     // Retry to the user; it never promised an automatic one.
     await db.update(issueRecoveryActions).set({
@@ -228,7 +236,7 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
       decidedAt: now.toISOString() });
     return { requested: false, reason: "reset_beyond_wait" };
   }
-  if (!failover?.available && reset.resetAt.getTime() > now.getTime()) {
+  if (!failover?.available && reset && reset.resetAt.getTime() > now.getTime()) {
     // A hold saved by an earlier release names no reset; tell its reader when work resumes.
     if (!action.evidence?.providerLimitResetAt) {
       const actorId = await accountableUser(db, run);
@@ -245,7 +253,7 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
       ? new Date(Math.max(failover.nextResetAt.getTime(), now.getTime() + 60_000)) : null;
     return { requested: false, waitUntil: sooner ?? reset.resetAt };
   }
-  if (now.getTime() - reset.resetAt.getTime() > STALE_RESET_MS) return done("reset_stale", { resetAt: reset.resetAt.toISOString() });
+  if (reset && now.getTime() - reset.resetAt.getTime() > STALE_RESET_MS) return done("reset_stale", { resetAt: reset.resetAt.toISOString() });
   const issueId = action.sourceIssueId;
   const [issue] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
     .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
@@ -270,8 +278,10 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
       idempotencyKey: `${PROVIDER_LIMIT_RESUME_KEY_PREFIX}${run.id}`, observedRunId: run.id,
       initiatedBy: "provider_limit_reset", prepareChatRetry: input.prepareChatRetry });
     if (!receipt.accepted || !receipt.requestId) return done("retry_stale");
-    await settle(db, action.id, { state: "requested", requestId: receipt.requestId, resetAt: reset.resetAt.toISOString(),
-      requestedAt: now.toISOString(), ...(failover?.available ? { poolFailover: true } : {}) });
+    await settle(db, action.id, { state: "requested", requestId: receipt.requestId,
+      ...(reset ? { resetAt: reset.resetAt.toISOString() } : {}), requestedAt: now.toISOString(),
+      ...(failover?.available ? { poolFailover: true } : {}) },
+    !reset && failover?.available ? "Paperclip requested a new run on another AI connection in the pool." : undefined);
     return { requested: true, requestId: receipt.requestId };
   } catch (error) {
     // Authority or conversation checks refused it; the visible Retry remains.
