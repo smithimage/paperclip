@@ -27,6 +27,54 @@ mod human_input_validation;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 static RECEIPT_LIMIT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn codex_launch_arguments_allow_large_filesystem_profiles_and_keep_other_limits() {
+    let mut config: CodexProviderConfig = serde_json::from_value(json!({
+        "provider": "codex", "driver": "codex_app_server",
+        "providerVersion": "codex-app-server-v1", "command": "codex",
+        "cwd": std::env::current_dir().unwrap()
+    }))
+    .unwrap();
+    let roots = (0..40)
+        .map(|index| format!("\"/runtime/{index}/{}\"=\"read\"", "s".repeat(128)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let write = format!("permissions.paperclip-runner-workspace-only.filesystem={{{roots}}}");
+    let read = format!("permissions.paperclip-runner-workspace-read-only.filesystem={{{roots}}}");
+    assert!(write.len() > 4096 && read.len() > 4096);
+    config.args = vec![
+        "-c".into(),
+        write.clone(),
+        "-c".into(),
+        read,
+        "app-server".into(),
+    ];
+    config.validate().unwrap();
+
+    let oversized_table = format!(
+        "permissions.paperclip-runner-workspace-only.filesystem={{{}}}",
+        "x".repeat(32 * 1024)
+    );
+    let individually_valid_table = format!(
+        "permissions.paperclip-runner-workspace-only.filesystem={{\"/{}\"=\"read\"}}",
+        "x".repeat(18 * 1024)
+    );
+    let oversized_launch = (0..16)
+        .flat_map(|_| ["-c".into(), individually_valid_table.clone()])
+        .collect();
+    for args in [
+        vec![write.clone()],
+        vec!["-c".into(), format!("model={}", "x".repeat(4096))],
+        vec!["-c".into(), write.replace("/runtime/", "/runtime/\0")],
+        vec!["-c".into(), oversized_table],
+        vec!["short".into(); 65],
+        oversized_launch,
+    ] {
+        config.args = args;
+        assert!(config.validate().is_err());
+    }
+}
+
 const EVENT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn event_deadline() -> std::time::Instant {

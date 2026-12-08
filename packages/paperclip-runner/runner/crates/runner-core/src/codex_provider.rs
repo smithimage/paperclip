@@ -123,6 +123,9 @@ const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-exec
 const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
+const MAX_PROVIDER_ARGUMENTS: usize = 64;
+const MAX_PROVIDER_ARGUMENT_BYTES: usize = 4096;
+const MAX_CODEX_FILESYSTEM_OVERRIDE_BYTES: usize = 32 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_PENDING_TOOL_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPLETED_TOOL_CALL_IDS: usize = 4_096;
@@ -629,9 +632,26 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
-        if self.args.len() > 64
-            || self.args.iter().any(|argument| {
-                argument.len() > 4096 || argument.chars().any(|character| character == '\0')
+        if self.args.len() > MAX_PROVIDER_ARGUMENTS
+            || self.args.iter().map(String::len).sum::<usize>()
+                > MAX_PROVIDER_ARGUMENTS * MAX_PROVIDER_ARGUMENT_BYTES
+            || self.args.iter().enumerate().any(|(index, argument)| {
+                if argument.contains('\0') {
+                    return true;
+                }
+                if argument.len() <= MAX_PROVIDER_ARGUMENT_BYTES {
+                    return false;
+                }
+                // Paperclip serializes the run's workspace, instruction and skill roots
+                // as one TOML table per Codex permission profile. Keep the whole table
+                // intact while bounding both these overrides and the launch as a whole.
+                !(self.provider == "codex"
+                    && index > 0
+                    && self.args[index - 1] == "-c"
+                    && argument.len() <= MAX_CODEX_FILESYSTEM_OVERRIDE_BYTES
+                    && argument.ends_with('}')
+                    && (argument.starts_with("permissions.paperclip-runner-workspace-only.filesystem={")
+                        || argument.starts_with("permissions.paperclip-runner-workspace-read-only.filesystem={")))
             })
         {
             return Err(LocalRunnerError::invalid(
