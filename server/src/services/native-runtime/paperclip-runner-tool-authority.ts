@@ -1,5 +1,5 @@
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
-import { ACE_SKILLBOOK, ACE_SKILLBOOK_DEFINITION, aceSkillbookSchema, aceSkillbookWrites, isAceRoutine, readAceConfig, runAceSkillbook } from "./ace-runtime.js";
+import { ACE_SKILLBOOK, ACE_SKILLBOOK_DEFINITION, aceDiscoverOptions, aceSkillbookSchema, aceSkillbookWrites, discoverAceSkillbook, isAceRoutine, readAceConfig, runAceSkillbook } from "./ace-runtime.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
@@ -718,6 +718,11 @@ export class PaperclipRunnerToolAuthority {
         || !this.definitions().some(definition => definition.name === ACE_SKILLBOOK)) throw forbidden("ACE Skillbook is unavailable to this task");
       const parsed = aceSkillbookSchema.safeParse(call.arguments);
       if (!parsed.success) throw badRequest("Invalid ACE Skillbook command or options");
+      if (parsed.data.command === "discover") {
+        const options = aceDiscoverOptions.safeParse(parsed.data.options ?? {});
+        if (!options.success) throw badRequest("Invalid ACE discovery limit or project");
+        return settleRunnerBridgeRead(() => discoverAceSkillbook(this.db, config, this.#privacyActor(context.run), options.data));
+      }
       const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
       const token = this.#apiToken(context);
       if (!apiUrl || !token) throw new Error("ACE Skillbook cannot establish scoped Paperclip API access");

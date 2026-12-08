@@ -1,11 +1,14 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
+import type { Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { logger } from "../../middleware/logger.js";
+import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
+import { issueService } from "../issues.js";
 
 const absolutePath = z.string().refine(isAbsolute);
 const configSchema = z.object({
@@ -106,6 +109,39 @@ export const ACE_SKILLBOOK_DEFINITION = { name: ACE_SKILLBOOK,
   inputSchema: z.toJSONSchema(aceSkillbookSchema) };
 export function aceSkillbookWrites(command: z.infer<typeof aceSkillbookSchema>["command"]) {
   return !(readCommands as readonly string[]).includes(command);
+}
+
+export const aceDiscoverOptions = z.object({
+  board: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(20).default(10),
+  project: z.union([z.literal(""), z.uuid()]).optional(),
+});
+
+export async function discoverAceSkillbook(db: Db, config: AceConfig, actor: AuthorizationActor,
+  options: z.infer<typeof aceDiscoverOptions>) {
+  const { companyId } = config;
+  const access = authorizationService(db);
+  // Discovery needs the issue index only. The full HTTP list also loads run and
+  // interruption details, and its general board-touched filter is unbounded here.
+  const [canReadCompany, readCondition] = await Promise.all([
+    access.decide({ actor, action: "company_scope:read", resource: { type: "company", companyId } }),
+    issueReadSqlCondition(db, actor),
+  ]);
+  const rows = await issueService(db).list(companyId, {
+    listProjection: "index", readCondition, projectId: options.project || undefined,
+    status: options.board ? "done,in_review,blocked,in_progress,todo" : "done,in_review",
+    ...(options.board ? { touchedByUserId: "local-board", touchedCandidates: "participation" as const } : {}),
+    updatedSince: new Date(Date.now() - 28 * 86_400_000).toISOString(),
+    sortField: "updated", sortDir: "desc", limit: 100,
+  });
+  const eligible = rows.filter(row => row.companyId === companyId && row.visibility === "open"
+    && row.originKind !== "routine_execution" && !existsSync(join(config.store, companyId, "cases", row.id, "case.json")));
+  const decisions = canReadCompany.allowed ? null : await access.decideReads(actor, eligible.map(row => ({
+    type: "issue", companyId, issueId: row.id, projectId: row.projectId, parentIssueId: row.parentId,
+    assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId, status: row.status,
+  })));
+  const readable = decisions ? eligible.filter((_row, index) => decisions[index]?.allowed) : eligible;
+  return readable.slice(0, options.limit).map(({ id, identifier, title, status, projectId }) => ({ id, identifier, title, status, projectId }));
 }
 
 export async function runAceSkillbook(config: AceConfig, issue: Pick<AceIssue, "id" | "companyId" | "originKind" | "originId">,

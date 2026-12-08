@@ -1,8 +1,13 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { aceSkillbookSchema, aceSkillbookWrites, prepareAceTurn, runAceSkillbook } from "./ace-runtime.js";
+import type { Db } from "@paperclipai/db";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { aceDiscoverOptions, aceSkillbookSchema, aceSkillbookWrites, discoverAceSkillbook, prepareAceTurn, runAceSkillbook } from "./ace-runtime.js";
+
+const { list, decide, decideReads } = vi.hoisted(() => ({ list: vi.fn(), decide: vi.fn(), decideReads: vi.fn() }));
+vi.mock("../issues.js", () => ({ issueService: () => ({ list }) }));
+vi.mock("../authorization.js", () => ({ authorizationService: () => ({ decide, decideReads }), issueReadSqlCondition: vi.fn() }));
 
 const companyId = "10000000-0000-4000-8000-000000000001";
 const agentId = "10000000-0000-4000-8000-000000000002";
@@ -40,17 +45,34 @@ describe("host ACE runtime", () => {
     expect(regular).toBe("");
   });
 
-  it("runs discover with the bound company and persistent store, and refuses arbitrary commands or an unrelated caller", async () => {
+  it("runs Skillbook with the bound company and persistent store, and refuses arbitrary commands or an unrelated caller", async () => {
     await writeFile(config.skillbook, `if (process.env.PAPERCLIP_API_KEY !== "fixture-token") process.exit(2);
       console.log(JSON.stringify({ args: process.argv.slice(2), company: process.env.PAPERCLIP_COMPANY_ID, store: process.env.CEO_ACE_STORE }));`);
-    const request = aceSkillbookSchema.parse({ command: "discover", options: { board: "yes", limit: "10" } });
+    const request = aceSkillbookSchema.parse({ command: "shown", options: { limit: "10" } });
     expect(await runAceSkillbook(config, issue, agentId, "http://127.0.0.1:3101", "fixture-token", request)).toEqual({
-      args: ["discover", "--board=yes", "--limit=10"], company: companyId, store: root,
+      args: ["shown", "--limit=10"], company: companyId, store: root,
     });
     await expect(runAceSkillbook(config, issue, "other-agent", "http://127.0.0.1:3101", "fixture-token", request)).rejects.toThrow("unavailable");
     expect(aceSkillbookSchema.safeParse({ command: "seed" }).success).toBe(false);
     expect(aceSkillbookSchema.safeParse({ command: "discover", options: { store: "/tmp" } }).success).toBe(false);
     expect(aceSkillbookWrites("discover")).toBe(false);
     expect(aceSkillbookWrites("vote")).toBe(true);
+  });
+
+  it("discovers readable, unindexed cases using the board participation index", async () => {
+    const candidate = { ...issue, identifier: "ACE-2", originKind: "manual", visibility: "open", status: "done" };
+    const alreadyIndexed = join(root, companyId, "cases", "indexed");
+    await mkdir(alreadyIndexed, { recursive: true });
+    await writeFile(join(alreadyIndexed, "case.json"), "{}");
+    decide.mockResolvedValue({ allowed: false });
+    decideReads.mockResolvedValue([{ allowed: false }, { allowed: true }]);
+    list.mockResolvedValue([candidate, { ...candidate, id: "readable", identifier: "ACE-3" }, { ...candidate, id: "indexed" },
+      { ...candidate, id: "private", visibility: "private" }, { ...candidate, id: "routine", originKind: "routine_execution" }]);
+    const options = aceDiscoverOptions.parse({ board: "yes", limit: "10" });
+    expect(await discoverAceSkillbook({} as Db, config, { type: "agent", companyId, agentId, source: "agent_jwt" }, options)).toEqual([
+      { id: "readable", identifier: "ACE-3", title: candidate.title, status: "done", projectId: null },
+    ]);
+    expect(list).toHaveBeenCalledWith(companyId, expect.objectContaining({ listProjection: "index", touchedByUserId: "local-board",
+      touchedCandidates: "participation", sortField: "updated", limit: 100 }));
   });
 });
