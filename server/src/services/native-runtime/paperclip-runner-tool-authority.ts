@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
+import { ACE_SKILLBOOK, ACE_SKILLBOOK_DEFINITION, aceSkillbookSchema, aceSkillbookWrites, isAceRoutine, readAceConfig, runAceSkillbook } from "./ace-runtime.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
@@ -470,6 +471,10 @@ export class PaperclipRunnerToolAuthority {
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
+    if (workMode === "standard" && !this.binding.firstPartyOnly && !this.binding.dotRuntime
+      && !this.binding.museRuntime && readAceConfig(this.binding.companyId)?.curatorAgentId === this.binding.agentId) {
+      definitions.push(ACE_SKILLBOOK_DEFINITION);
+    }
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
     definitions.push(REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION);
@@ -579,7 +584,7 @@ export class PaperclipRunnerToolAuthority {
       if (result === undefined) return null;
       return { result: call.tool === "hire_agent" ? hireAgentResult(result, context.actor.adapterConfig?.provider) : apiToolResult(result) };
     }
-    if (call.tool === "workspace_write" || call.tool === "workspace_run") {
+    if (call.tool === "workspace_write" || call.tool === "workspace_run" || call.tool === ACE_SKILLBOOK) {
       const bridge = record(record(run.resultJson?.bridgeToolReceipts)[callKey]);
       if (bridge.state === "completed" && bridge.tool === call.tool
         && bridge.digest === toolInputDigest({ tool: call.tool, arguments: call.arguments })
@@ -706,6 +711,19 @@ export class PaperclipRunnerToolAuthority {
     }
     await this.#assertToolScope(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
+    if (call.tool === ACE_SKILLBOOK) {
+      const context = await this.#boundContext({ tool: call.tool });
+      const config = readAceConfig(this.binding.companyId);
+      if (!config || !isAceRoutine(config, this.binding.agentId, context.issue) || context.issue.workMode !== "standard"
+        || !this.definitions().some(definition => definition.name === ACE_SKILLBOOK)) throw forbidden("ACE Skillbook is unavailable to this task");
+      const parsed = aceSkillbookSchema.safeParse(call.arguments);
+      if (!parsed.success) throw badRequest("Invalid ACE Skillbook command or options");
+      const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
+      const token = this.#apiToken(context);
+      if (!apiUrl || !token) throw new Error("ACE Skillbook cannot establish scoped Paperclip API access");
+      const execute = () => runAceSkillbook(config, context.issue, this.binding.agentId, apiUrl, token, parsed.data);
+      return aceSkillbookWrites(parsed.data.command) ? this.#bridgeMutation(call, execute) : settleRunnerBridgeRead(execute);
+    }
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {
       const authorize = async () => {
         const current = await this.#boundContext({ tool: call.tool });

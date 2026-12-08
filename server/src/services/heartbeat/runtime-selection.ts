@@ -1,4 +1,5 @@
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
+import { ACE_REFLECTION_GUIDANCE, isAceRoutine, prepareAceTurn, readAceConfig } from "../native-runtime/ace-runtime.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
@@ -35,6 +36,7 @@ import {
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
+  issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
@@ -829,6 +831,21 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? await readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }) : null;
+      const aceProvider = nativeProvider.provider === "codex" ? "codex"
+        : nativeProvider.provider === "acpx" && nativeProvider.acpxAgent === "claude" ? "claude" : null;
+      const aceConfig = aceProvider && !nativeReviewRequest && !isConversation(issueContext) && context.conversationMode !== true
+        && !paperclipWakePayload?.externalChatProvider ? readAceConfig(agent.companyId) : null;
+      const [aceIssue] = aceConfig ? await db.select({ id: issues.id, companyId: issues.companyId, title: issues.title,
+        identifier: issues.identifier, description: issues.description, projectId: issues.projectId,
+        originKind: issues.originKind, originId: issues.originId }).from(issues)
+        .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId))).limit(1) : [];
+      const aceTurn = aceConfig && aceIssue && aceProvider ? await measureRunPhase("runtime_selection.runtime_context", () =>
+        prepareAceTurn(aceConfig, aceIssue, { id: agent.id, role: agent.role }, aceProvider)) : "";
+      // Codex cannot add a direct tool to an already opened thread. Rotate only
+      // the old ACE routine's thread when it first receives the host tool.
+      const previousTaskPrompt = parseObject(parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput).task).prompt;
+      const resumeNativeRun = aceIssue && isAceRoutine(aceConfig, agent.id, aceIssue)
+        && !(typeof previousTaskPrompt === "string" && previousTaskPrompt.includes(ACE_REFLECTION_GUIDANCE)) ? null : previousNativeRun;
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               agentKeyId: agentIdentity?.keyId,
@@ -843,6 +860,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   }),
                 ) ??
                 `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`,
+                aceTurn,
                 !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
@@ -924,11 +942,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               runtimeContext: nativeRuntimeContext,
             });
       const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () => describeRunnerdNativeSessionBackend(buildExecution({
-        normalizedSessionId: nativeSessionId, resumedSession: previousNativeRun !== null,
+        normalizedSessionId: nativeSessionId, resumedSession: resumeNativeRun !== null,
       })));
       toolRefreshOnResume = backendDescriptor.capabilities.toolRefreshOnResume === true;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
-        previousRun: previousNativeRun,
+        previousRun: resumeNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
         toolRefreshOnResume,
