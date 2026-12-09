@@ -840,7 +840,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         originKind: issues.originKind, originId: issues.originId }).from(issues)
         .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId))).limit(1) : [];
       const aceTurn = aceConfig && aceIssue && aceProvider ? await measureRunPhase("runtime_selection.runtime_context", () =>
-        prepareAceTurn(aceConfig, aceIssue, { id: agent.id, role: agent.role }, aceProvider)) : "";
+        prepareAceTurn(aceConfig, aceIssue, { id: agent.id, role: agent.role }, aceProvider,
+          { db, responsibleUserId: run.responsibleUserId, managedAiRuntime })) : "";
       // Codex cannot add a direct tool to an already opened thread. Rotate only
       // the old ACE routine's thread when it first receives the host tool.
       const previousTaskPrompt = parseObject(parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput).task).prompt;

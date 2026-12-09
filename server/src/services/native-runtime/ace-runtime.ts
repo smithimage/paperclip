@@ -3,17 +3,25 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { logger } from "../../middleware/logger.js";
+import { resolveCodexCommand } from "../../vendor/paperclip-runner/index.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { issueService } from "../issues.js";
+import { withManagedAiProbe } from "../ai-connection-runtime.js";
 
+const bundledSelector = fileURLToPath(new URL("../scripts/ace-select.mjs", import.meta.url));
 const absolutePath = z.string().refine(isAbsolute);
 const configSchema = z.object({
   companyId: z.uuid(), curatorAgentId: z.uuid(), routineIds: z.array(z.uuid()).min(1),
-  store: absolutePath, selector: absolutePath, skillbook: absolutePath,
+  store: absolutePath, selector: absolutePath.default(bundledSelector), skillbook: absolutePath,
+  lunaConnection: z.object({
+    provider: z.literal("openai"), method: z.literal("subscription"), mode: z.literal("shared"),
+    connectionId: z.uuid(), grantId: z.uuid(),
+  }).strict().optional(),
 }).strict();
 type AceConfig = z.infer<typeof configSchema>;
 type AceIssue = { id: string; companyId: string; identifier: string | null; title: string; description: string | null;
@@ -22,7 +30,12 @@ type AceIssue = { id: string; companyId: string; identifier: string | null; titl
 export function readAceConfig(companyId: string): AceConfig | null {
   try {
     const config = configSchema.parse(JSON.parse(readFileSync(join(resolvePaperclipInstanceRoot(), "ace-runtime.json"), "utf8")));
-    return config.companyId === companyId ? config : null;
+    if (config.companyId !== companyId) return null;
+    // Migrate instances that used the standard host hook before the selector shipped with the server.
+    if (config.lunaConnection && config.selector === join(config.store, "hook", "ace-select.mjs")) {
+      return { ...config, selector: bundledSelector };
+    }
+    return config;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") logger.warn("Invalid ACE runtime configuration");
     return null;
@@ -35,17 +48,20 @@ export function isAceRoutine(config: AceConfig | null, agentId: string, issue: P
 }
 
 const CAPTURE_BYTES = 64 * 1024;
-function runAceScript(script: string, args: string[], input: string, environment: NodeJS.ProcessEnv, timeout: number) {
+type CodexHomeLease = (use: (home: string) => Promise<void>) => Promise<void>;
+
+function runAceScript(script: string, args: string[], input: string, environment: NodeJS.ProcessEnv, timeout: number,
+  leaseCodexHome?: CodexHomeLease) {
   return new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
-    const child = spawn(process.execPath, [script, ...args], { stdio: ["pipe", "pipe", "pipe"],
+    const child = spawn(process.execPath, [script, ...args], { stdio: leaseCodexHome ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
       env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: homedir(), ...environment },
       windowsHide: true,
     });
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("ACE command timed out")); }, timeout);
-    const collect = (stream: NodeJS.ReadableStream) => {
+    const collect = (stream: NodeJS.ReadableStream | null) => {
       const chunks: Buffer[] = [];
       let bytes = 0;
-      stream.on("data", (chunk: Buffer) => {
+      stream?.on("data", (chunk: Buffer) => {
         bytes += chunk.length;
         if (bytes <= CAPTURE_BYTES) chunks.push(chunk);
         else { child.kill("SIGKILL"); reject(new Error("ACE command output exceeded its limit")); }
@@ -53,10 +69,20 @@ function runAceScript(script: string, args: string[], input: string, environment
       return () => Buffer.concat(chunks).toString("utf8");
     };
     const stdout = collect(child.stdout), stderr = collect(child.stderr);
+    if (leaseCodexHome) {
+      const closed = new Promise<void>((complete) => { child.once("close", () => complete()); });
+      const sendHome = (codexHome: string | null) => {
+        if (child.connected) child.send({ codexHome }, () => { /* The selector may have timed out. */ });
+      };
+      child.once("message", (message) => {
+        if (message !== "ace:codex-home") return;
+        void leaseCodexHome(async (home) => { sendHome(home); await closed; }).catch(() => sendHome(null));
+      });
+    }
     child.once("error", error => { clearTimeout(timer); reject(error); });
     child.once("close", code => { clearTimeout(timer); resolve({ stdout: stdout(), stderr: stderr(), code }); });
-    child.stdin.on("error", () => { /* Close reports an early child exit. */ });
-    child.stdin.end(input);
+    child.stdin?.on("error", () => { /* Close reports an early child exit. */ });
+    child.stdin?.end(input);
   });
 }
 
@@ -66,7 +92,39 @@ export const ACE_REFLECTION_GUIDANCE = [
   "Use these tool results for the reflection. The provider shell does not need Paperclip credentials or a path to the host store.",
 ].join("\n");
 
-export async function prepareAceTurn(config: AceConfig, issue: AceIssue, agent: { id: string; role: string }, provider: "claude" | "codex") {
+type AceConnectionContext = {
+  db: Db;
+  responsibleUserId: string | null;
+  managedAiRuntime?: {
+    attribution: { connectionId: string; grantId: string };
+    config: { env: Record<string, unknown> };
+  };
+};
+
+function aceCodexAccess(config: AceConfig, issue: AceIssue, agentId: string, context?: AceConnectionContext) {
+  const binding = config.lunaConnection;
+  if (!binding || !context) return {};
+  const managed = context.managedAiRuntime;
+  const home = managed?.config.env.CODEX_HOME;
+  const reuseHome = managed?.attribution.connectionId === binding.connectionId && managed.attribution.grantId === binding.grantId &&
+    typeof home === "string" && isAbsolute(home) ? home : undefined;
+  let command: string;
+  try { command = resolveCodexCommand(); }
+  catch { return {}; }
+  const leaseHome: CodexHomeLease | undefined = reuseHome ? undefined : (use) =>
+    withManagedAiProbe(context.db, {
+      companyId: issue.companyId, agentId, responsibleUserId: context.responsibleUserId,
+      adapterType: "paperclip_runner", binding, config: { provider: "codex", model: "gpt-6-luna" },
+    }, async (runtime) => {
+      const acquiredHome = runtime.config.env.CODEX_HOME;
+      if (typeof acquiredHome !== "string" || !isAbsolute(acquiredHome)) throw new Error("Missing managed Codex home");
+      await use(acquiredHome);
+    });
+  return { command, home: reuseHome, leaseHome };
+}
+
+export async function prepareAceTurn(config: AceConfig, issue: AceIssue, agent: { id: string; role: string },
+  provider: "claude" | "codex", connectionContext?: AceConnectionContext) {
   if (issue.companyId !== config.companyId) return "";
   let temporary: string | undefined;
   let lessons = "";
@@ -77,13 +135,14 @@ export async function prepareAceTurn(config: AceConfig, issue: AceIssue, agent: 
       writeFile(join(contextFiles, "issue.json"), JSON.stringify({ ...issue, description: issue.description?.slice(0, 6000) ?? null }), { mode: 0o600 }),
       writeFile(join(contextFiles, "agent.json"), JSON.stringify({ ...agent, companyId: issue.companyId }), { mode: 0o600 }),
     ]);
+    const codex = aceCodexAccess(config, issue, agent.id, connectionContext);
     // The existing selector's file reader supplies this run's verified context.
-    // Codex uses the same cached or deterministic selection even if Claude is exhausted.
     const result = await runAceScript(config.selector, [], "{}", {
       ACE_HOOK_DIR: join(config.store, "hook"), CEO_ACE_STORE: config.store, ACE_HOOK_FAKE: contextFiles,
       ...(provider === "claude" ? { ACE_HOOK_FAKE_REAL_HAIKU: "1" } : {}),
+      ...(codex.command ? { ACE_CODEX_COMMAND: codex.command, ACE_CODEX_HOME: codex.home } : {}),
       PAPERCLIP_COMPANY_ID: issue.companyId, PAPERCLIP_TASK_ID: issue.id, PAPERCLIP_AGENT_ID: agent.id,
-    }, 24_000);
+    }, 24_000, codex.leaseHome);
     if (result.code === 0) lessons = result.stdout.trim().slice(0, 16_000);
     else logger.warn({ issueId: issue.id, exitCode: result.code }, "ACE lesson selector failed");
   } catch {

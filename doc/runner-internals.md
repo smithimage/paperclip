@@ -724,3 +724,19 @@ records rotation, unchanged credential, changed binding, undispatched task, or a
 null export. No secret bytes appear in PRP events or lease metadata. The plugin
 provider must support live account-bound exports before enabling the paired Core
 handler.
+
+### ACE lesson selection
+
+ACE is enabled per company through the instance's `ace-runtime.json`. To
+enable Luna, set `lunaConnection` to an authorized shared OpenAI subscription
+binding with `provider: "openai"`, `method: "subscription"`, `mode: "shared"`,
+and the connection and grant IDs. ACE reuses a matching managed Codex home or
+obtains access through the normal agent and responsible-user authorization
+when an uncached selection needs Luna. The default selector ships in the server
+package. An existing standard hook path under `store/hook/ace-select.mjs` uses
+the bundled selector when Luna is enabled. Explicit custom paths remain valid.
+
+Claude runs try Haiku first. Codex runs can go directly to GPT-6 Luna. Model
+errors, timeouts, and invalid selections fall back to the local vote-ranked
+rules. The selector reserves time for that fallback within its 22-second
+deadline.
