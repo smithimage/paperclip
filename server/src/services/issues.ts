@@ -6320,7 +6320,7 @@ function issueListVisibilityConditions(companyId: string, filters?: IssueFilters
     && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId
     && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId
     && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && filters?.inboxArchive?.mode !== "archived") {
-    conditions.push(nonIdleSlackIssueCondition());
+    conditions.push(nonIdleSlackIssueCondition(companyId));
   }
   if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
   if (filters?.readCondition) conditions.push(filters.readCondition);
@@ -8791,7 +8791,7 @@ export function issueService(db: Db) {
       const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
       if (scopeCondition) conditions.push(scopeCondition);
       if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
-        conditions.push(nonIdleSlackIssueCondition());
+        conditions.push(nonIdleSlackIssueCondition(companyId));
       }
       const displayStatuses = parseStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));

@@ -93,12 +93,19 @@ export function externalConversationStateSql() {
   )`;
 }
 
-export function nonIdleSlackIssueCondition() {
+export function nonIdleSlackIssueCondition(companyId?: string) {
   const scalarNotWaitingDisjunction = sql.join(
     SLACK_WAITING_SCALAR_PRECONDITIONS.map((entry) => entry.whenNotWaiting),
     sql` or `,
   );
-  return sql<boolean>`(${scalarNotWaitingDisjunction} or ${externalConversationStateSql()} is distinct from 'waiting')`;
+  const nonIdle = sql<boolean>`(${scalarNotWaitingDisjunction} or ${externalConversationStateSql()} is distinct from 'waiting')`;
+  if (companyId === undefined) return nonIdle;
+  // With a company-scoped outer query, PostgreSQL can check eligible endpoints once.
+  return sql<boolean>`case when exists (
+    select 1 from chat_endpoints endpoint
+    where endpoint.company_id = ${companyId} and endpoint.provider in ('slack', 'speko')
+      and endpoint.status in ('active', 'verifying') and endpoint.assigned_agent_id is not null
+  ) then ${nonIdle} else true end`;
 }
 
 /** Called inside message admission while its transaction owns the issue lock. */

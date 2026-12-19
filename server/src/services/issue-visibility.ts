@@ -179,8 +179,8 @@ export function surfaceScopeCondition(filters?: {
 }
 
 /** Work queues and execution totals omit persistent conversation containers. */
-export function executionIssueCondition(): SQL {
-  return and(visibleIssueCondition(), ne(issues.scope, "chat"), isNull(issues.conversationAgentId), nonIdleSlackIssueCondition())!;
+export function executionIssueCondition(companyId?: string): SQL {
+  return and(visibleIssueCondition(), ne(issues.scope, "chat"), isNull(issues.conversationAgentId), nonIdleSlackIssueCondition(companyId))!;
 }
 
 export function attentionIssueCondition(includeConversations = false): SQL {

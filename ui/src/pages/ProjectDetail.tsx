@@ -2,8 +2,8 @@ import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
+import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Issue, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -192,6 +192,8 @@ function ProjectTilePicker({
 
 /* ── List (issues) tab content ── */
 
+const PROJECT_TASK_PAGE_SIZE = 100;
+
 function ProjectIssuesList({ projectId, companyId }: { projectId: string; companyId: string }) {
   const showAgentCreatedTasks = useShowAgentCreatedTasks(companyId, "paperclip:project-issues-view");
   const queryClient = useQueryClient();
@@ -224,12 +226,21 @@ function ProjectIssuesList({ projectId, companyId }: { projectId: string; compan
     enabled: !!companyId,
   });
 
-  const issuesQuery = useQuery({
-    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), showAgentCreatedTasks],
-    queryFn: () => issuesApi.listAll(companyId, { projectId, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }),
+  const issuesQuery = useInfiniteQuery({
+    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), "pages", showAgentCreatedTasks],
+    queryFn: ({ pageParam, signal }) => issuesApi.listCompact(companyId, {
+      projectId, projection: "index", includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks,
+      sortField: "updated", sortDir: "desc", limit: PROJECT_TASK_PAGE_SIZE, offset: pageParam,
+    }, { signal }),
+    initialPageParam: 0,
+    getNextPageParam: (page, _pages, offset) => page.length === PROJECT_TASK_PAGE_SIZE ? offset + page.length : undefined,
     enabled: !!companyId,
   });
-  const { data: issues } = issuesQuery;
+  const issues = useMemo(() => {
+    const byId = new Map(issuesQuery.data?.pages.flat().map(issue => [issue.id, issue]));
+    return [...byId.values()] as Issue[];
+  }, [issuesQuery.data]);
+  const searchFilters = useMemo(() => ({ includeAgentCreatedTasks: showAgentCreatedTasks }), [showAgentCreatedTasks]);
   const issuesView = useQueryView(issuesQuery);
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
 
@@ -241,18 +252,29 @@ function ProjectIssuesList({ projectId, companyId }: { projectId: string; compan
   if (issuesView.kind === "error") return <QueryErrorState error={issuesView.error} action="load project tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
 
   return (
-    <IssuesList
-      issues={issues ?? []}
-      isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
-      agents={agents}
-      projects={projects}
-      liveIssueIds={liveIssueIds}
-      projectId={projectId}
-      enableAgentCreatedVisibilityFilter
-      toolbarPresentation="collection"
-      viewStateKey="paperclip:project-issues-view"
-      onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-    />
+    <>
+      <IssuesList
+        issues={issues}
+        isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
+        agents={agents}
+        projects={projects}
+        liveIssueIds={liveIssueIds}
+        projectId={projectId}
+        searchFilters={searchFilters}
+        enableAgentCreatedVisibilityFilter
+        toolbarPresentation="collection"
+        viewStateKey="paperclip:project-issues-view"
+        onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
+      />
+      {issuesQuery.hasNextPage && (
+        <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+          <span>{issuesQuery.isFetchNextPageError ? "Couldn't load more tasks." : `${issues.length} tasks loaded. Load more to include them in filters.`}</span>
+          <Button type="button" size="sm" variant="outline" disabled={issuesQuery.isFetching} onClick={() => void issuesQuery.fetchNextPage()}>
+            {issuesQuery.isFetchingNextPage ? "Loading…" : "Load more tasks"}
+          </Button>
+        </div>
+      )}
+    </>
   );
 }
 

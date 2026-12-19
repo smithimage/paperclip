@@ -137,6 +137,8 @@ function linuxParentPid(stat: string): number {
   return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
 }
 
+const PROC_FD_READ_BATCH_SIZE = 8;
+
 async function ownedByServerUser(pid: string): Promise<boolean> {
   const status = await readFile(`/proc/${pid}/status`, "utf8").catch(() => "");
   const realUid = /^Uid:\s+(\d+)/m.exec(status)?.[1];
@@ -198,9 +200,14 @@ const linuxInspector: LocalProcessInspector = {
           if ((error.code === "EACCES" || error.code === "EPERM") && await ownedByServerUser(pid)) hidden.push(Number(pid));
           return [] as string[];
         });
-        for (const fd of fds) {
-          const link = await readlink(`/proc/${pid}/fd/${fd}`).catch(() => null);
-          if (link && wanted.has(link) && !owners.has(link)) owners.set(link, Number(pid));
+        // Keep process order for sockets inherited by multiple processes. Batch
+        // the descriptor reads within each process to avoid one round trip per fd.
+        for (let offset = 0; offset < fds.length && owners.size < wanted.size; offset += PROC_FD_READ_BATCH_SIZE) {
+          const links = await Promise.all(fds.slice(offset, offset + PROC_FD_READ_BATCH_SIZE)
+            .map((fd) => readlink(`/proc/${pid}/fd/${fd}`).catch(() => null)));
+          for (const link of links) {
+            if (link && wanted.has(link) && !owners.has(link)) owners.set(link, Number(pid));
+          }
         }
       }
     }
