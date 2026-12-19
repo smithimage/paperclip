@@ -135,6 +135,7 @@ import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace
 import { createNativeProviderFailureObservation, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
+import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateIsOpenedSessionBeforeTurn, runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
@@ -13699,7 +13700,7 @@ async function executePaperclipNativeSessionAttempt(
         : null;
       const repeatedRemoteStartupFailure = remoteStartupRejection
         && nativeRepeatedStartupFailure(error, previousStartupSignature);
-      const sourceFailureCode =
+      const initialFailureCode =
         classifiedFailureCode === "native_event_replay_conflict"
           ? classifiedFailureCode
           : providerUsageLimitObserved
@@ -13714,16 +13715,24 @@ async function executePaperclipNativeSessionAttempt(
                 environmentLeaseId: durableRunnerBinding?.environmentLeaseId ?? input.execution.binding.executionWorkspaceId,
                 runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
                 turnId: `turn-${input.execution.binding.runId}`, itemId: `item-${input.execution.binding.runId}` },
-              transientIngressFailure: sourceFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
+              transientIngressFailure: initialFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
                 && (error.failure.httpStatus === 429 || error.failure.httpStatus >= 500),
             } : undefined;
       const recoveryEvidence = await nativeProviderRecoveryEvidence({
         db: input.db,
         runId: input.execution.binding.runId,
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
-        sourceFailureCode,
+        sourceFailureCode: initialFailureCode,
         bootstrap,
       });
+      const providerFailure = providerFailureFromError(error);
+      // An exhausted account with no reported reset needs a different
+      // connection, not another same-run session.open on the same account.
+      const startupQuotaExhausted = classifiedFailureCode === "provider_session_open_rejected"
+        && recoveryEvidence.recoveryMode === "bootstrap_retry" && providerFailure?.phase === "startup"
+        && providerFailure.category === "quota_exhausted" && providerFailure.retryability === "requires_action"
+        && !providerFailure.retryAt && !parseProviderQuotaClockReset(providerFailure.message, now);
+      const sourceFailureCode = startupQuotaExhausted ? "native_provider_usage_limit" : initialFailureCode;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
@@ -14124,8 +14133,10 @@ async function executePaperclipNativeSessionAttempt(
         const stillOwnsTask = stillOwnsExecution && ["in_progress", "in_review"].includes(failureTask.status);
         // A blocked task can have an admitted run (for example a blocker
         // check). A proven quota terminal still needs the task's Retry owner.
+        const quotaRetryMayRun = providerLimit?.plan.automatic || (sourceFailureCode === "native_provider_usage_limit"
+          && typeof record(updatedRun?.contextSnapshot?.aiRouterSelection).poolId === "string");
         const retryBlockedTask = stillOwnsExecution && failureTask.status === "blocked"
-          && !ownershipUnverified && providerLimit?.plan.automatic && !updated.resultId;
+          && !ownershipUnverified && quotaRetryMayRun && !updated.resultId;
         const resumeRefusedSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && sourceFailureCode === "runner_task_admission_rejected"
           ? await materializeNativeResumeRefusedContinuation({ tx: tx as unknown as Db,
@@ -14259,7 +14270,7 @@ async function executePaperclipNativeSessionAttempt(
           supersedeOnIdentityChange:
             recoveryProjection.supersedeOnIdentityChange,
         });
-        if (providerLimit?.plan.automatic && action.cause === "native_provider_usage_limit"
+        if (quotaRetryMayRun && action.cause === "native_provider_usage_limit"
           && action.evidence?.runId === input.execution.binding.runId) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitResume,
             JSON.stringify({ companyId: input.execution.binding.companyId }));
