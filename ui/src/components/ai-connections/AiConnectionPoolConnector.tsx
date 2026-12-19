@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, ExternalLink, Loader2, MoreHorizontal, Plus, Search, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ExternalLink, Loader2, MoreHorizontal, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { aiConnectionRouterAppDefinition, type AiConnectionPool, type AiConnectionPoolConfig, type AiConnectionPoolMember, type AiManagedConnectionSummary, type ToolConnection } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -37,8 +37,92 @@ function memberOf(account: AiManagedConnectionSummary): AiConnectionPoolMember {
   const profile: AiConnectionPoolMember["profile"] = account.provider === "openai" ? { provider: "codex", model: PAPERCLIP_RUNNER_DEFAULT_MODELS.codex }
     : account.provider === "anthropic" ? { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5" }
     : account.provider === "xai" ? { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }
+    : account.provider === "google" ? { provider: "acpx", acpxAgent: "antigravity", model: "" }
     : { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.6" };
   return { id: crypto.randomUUID(), binding: { mode: account.ownership === "shared" ? "shared" : "delegated", provider: account.provider, method: account.method, connectionId: account.id, grantId: account.grantId }, profile };
+}
+
+function PoolMemberModelField({
+  companyId,
+  member,
+  index,
+  disabled,
+  onChange,
+}: {
+  companyId: string;
+  member: AiConnectionPoolMember;
+  index: number;
+  disabled: boolean;
+  onChange: (model: string) => void;
+}) {
+  const isAntigravityOAuth = member.binding.provider === "google" && member.binding.method === "subscription";
+  const [refreshTick, setRefreshTick] = useState(0);
+  const modelsQuery = useQuery({
+    queryKey: ["pool-member-models", companyId, member.binding.connectionId, member.binding.grantId, refreshTick],
+    queryFn: () => agentsApi.adapterModels(companyId, "paperclip_runner", {
+      provider: "acpx",
+      acpxAgent: "antigravity",
+      aiConnection: member.binding,
+      ...(refreshTick > 0 ? { refresh: true } : {}),
+    }),
+    enabled: isAntigravityOAuth,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const models = modelsQuery.data ?? [];
+  const hasCurrent = !member.profile.model || models.some(model => model.id === member.profile.model);
+  if (!isAntigravityOAuth) {
+    return (
+      <label className="space-y-1 text-xs text-muted-foreground">
+        Model
+        <Input aria-label={`Model for connection ${index + 1}`} value={member.profile.model} onChange={event => onChange(event.target.value)} />
+      </label>
+    );
+  }
+  return (
+    <div className="space-y-1.5 text-xs text-muted-foreground">
+      <div className="flex items-center justify-between gap-2">
+        <span>Model</span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          disabled={disabled || modelsQuery.isFetching}
+          onClick={() => setRefreshTick(tick => tick + 1)}
+          aria-label={`Refresh models for connection ${index + 1}`}
+        >
+          <RefreshCw className={cn("size-3", modelsQuery.isFetching && "animate-spin")} />
+          Refresh
+        </Button>
+      </div>
+      {models.length > 0 && (
+        <select
+          aria-label={`Select model for connection ${index + 1}`}
+          disabled={disabled}
+          value={hasCurrent ? member.profile.model : ""}
+          onChange={event => { if (event.target.value) onChange(event.target.value); }}
+          className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground"
+        >
+          <option value="">Select a model…</option>
+          {models.map(model => (
+            <option key={model.id} value={model.id}>{model.label || model.id}</option>
+          ))}
+        </select>
+      )}
+      <Input
+        aria-label={`Model for connection ${index + 1}`}
+        placeholder={modelsQuery.isFetching ? "Loading Google Antigravity models…" : "Select or enter an exact model ID"}
+        value={member.profile.model}
+        onChange={event => onChange(event.target.value)}
+      />
+      {!member.profile.model.trim() && (
+        <p className="text-xs text-destructive">Select a model for Google Antigravity.</p>
+      )}
+      {modelsQuery.isError && (
+        <p className="text-xs text-muted-foreground">Could not load account models. Click Refresh or enter an exact model ID.</p>
+      )}
+    </div>
+  );
 }
 
 /** Native connector surface shared by all plugins implementing the pool contract. */
@@ -162,13 +246,30 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
       {connection && <div className="flex items-center justify-between gap-3"><h2 className="text-sm font-semibold">Connections</h2><Button variant="outline" size="sm" disabled={disabled} onClick={() => { setPickerMembers(draft.members); setPickerOpen(true); }}><Plus className="size-4" />Add connections</Button></div>}
       {orderedMembers}
       <p className="text-xs text-muted-foreground">{connection ? "Order changes apply to new tasks." : "Created paused. Enable it when you’re ready."}</p>
+      {!connection && draft.members.some(member => member.binding.provider === "google") && (
+        <div className="space-y-3 rounded-lg border border-border p-4">
+          <p className="text-sm font-medium">Choose a model for Google Antigravity</p>
+          {draft.members.map((member, index) => member.binding.provider === "google" ? (
+            <div key={member.id} className="space-y-2">
+              <p className={cn("text-xs font-medium", ANALYTICS_MASK_CLASS)}>{accounts.find(account => account.id === member.binding.connectionId)?.name ?? "Google Antigravity"}</p>
+              <PoolMemberModelField
+                companyId={companyId}
+                member={member}
+                index={index}
+                disabled={disabled}
+                onChange={model => setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...row.profile, model } } : row) })}
+              />
+            </div>
+          ) : null)}
+        </div>
+      )}
       {connection && <>
         <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.enabled} disabled={disabled} onCheckedChange={checked => setDraft({ ...draft, enabled: checked === true })} />Enable this pool</label>
         <details className="rounded-lg border border-border"><summary className="cursor-pointer px-4 py-3 text-sm font-medium">Advanced</summary><fieldset disabled={disabled} className="space-y-4 border-t border-border p-4">
           <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.mode === "usage_aware"} onCheckedChange={checked => setDraft({ ...draft, mode: checked ? "usage_aware" : "round_robin" })} />Skip connections near their usage limit</label>
           <label className="flex items-start gap-2 text-sm"><Checkbox className="mt-0.5" checked={draft.failover === true} onCheckedChange={checked => setDraft(configOf({ ...draft, failover: checked === true }))} /><span>Move started tasks to the next connection at a usage limit<span className="block text-xs text-muted-foreground">When a connection reaches its provider usage limit, the task continues on the next connection in a fresh session. It returns to its first connection after the limit resets. To move between providers, the agent must use Paperclip Runner.</span></span></label>
           {draft.mode === "usage_aware" && <label className="flex items-center gap-3 text-sm">Skip at<Input className="w-20" aria-label="Usage threshold" type="number" min={1} max={100} step={1} value={draft.thresholdPercent} onChange={event => setDraft({ ...draft, thresholdPercent: Number(event.target.value) })} />% usage</label>}
-          {draft.members.map((member, index) => <div key={member.id} className="space-y-2"><p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>{accounts.find(account => account.id === member.binding.connectionId)?.name ?? "Connection unavailable"}</p><div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-muted-foreground">Model<Input aria-label={`Model for connection ${index + 1}`} value={member.profile.model} onChange={event => setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...row.profile, model: event.target.value } } : row) })} /></label><label className="space-y-1 text-xs text-muted-foreground">Effort (optional)<Input aria-label={`Effort for connection ${index + 1}`} value={member.profile.effort ?? ""} onChange={event => { const { effort: _old, ...profile } = member.profile; setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...profile, ...(event.target.value.trim() ? { effort: event.target.value.trim() } : {}) } } : row) }); }} /></label></div></div>)}
+          {draft.members.map((member, index) => <div key={member.id} className="space-y-2"><p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>{accounts.find(account => account.id === member.binding.connectionId)?.name ?? "Connection unavailable"}</p><div className="grid gap-3 sm:grid-cols-2"><PoolMemberModelField companyId={companyId} member={member} index={index} disabled={disabled} onChange={model => setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...row.profile, model } } : row) })} /><label className="space-y-1 text-xs text-muted-foreground">Effort (optional)<Input aria-label={`Effort for connection ${index + 1}`} value={member.profile.effort ?? ""} onChange={event => { const { effort: _old, ...profile } = member.profile; setDraft({ ...draft, members: draft.members.map(row => row.id === member.id ? { ...row, profile: { ...profile, ...(event.target.value.trim() ? { effort: event.target.value.trim() } : {}) } } : row) }); }} /></label></div></div>)}
         </fieldset></details>
         <section aria-labelledby="pool-used-by" className="space-y-3">
           <div className="flex items-center justify-between gap-3">
@@ -185,7 +286,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
     </div>}
     <div className="mt-6 flex items-center justify-between gap-3 border-t border-border pt-4">
       <Button variant="ghost" disabled={busy} onClick={() => connection ? navigate("/apps") : step ? setStep(0) : navigate("/apps")}>{!connection && step ? "Back" : "Cancel"}</Button>
-      <Button disabled={disabled || draft.members.length === 0 || !Number.isInteger(draft.thresholdPercent) || draft.thresholdPercent < 1 || draft.thresholdPercent > 100} onClick={() => !connection && step === 0 ? setStep(1) : void save()}>{busy && <Loader2 className="size-4 animate-spin" />}{busy ? "Saving…" : connection ? "Save changes" : step ? "Create pool" : "Continue"}</Button>
+      <Button disabled={disabled || draft.members.length === 0 || (connection || step > 0 ? draft.members.some(member => !member.profile.model.trim()) : false) || !Number.isInteger(draft.thresholdPercent) || draft.thresholdPercent < 1 || draft.thresholdPercent > 100} onClick={() => !connection && step === 0 ? setStep(1) : void save()}>{busy && <Loader2 className="size-4 animate-spin" />}{busy ? "Saving…" : connection ? "Save changes" : step ? "Create pool" : "Continue"}</Button>
     </div>
     {agentPickerOpen && editing && agentsQuery.data && <PoolAgentPicker pool={editing}
       pools={poolsQuery.data ?? []} agents={agentsQuery.data} accounts={accountsQuery.data}

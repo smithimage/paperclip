@@ -241,6 +241,17 @@ describe("durable, authorized connection routing", () => {
     const claudeEffort = poolMemberRuntimeConfig(members[1]!, "paperclip_runner", { modelReasoningEffort: "xhigh" });
     expect(claudeEffort.config).toMatchObject({ provider: "acpx", acpxAgent: "claude", modelReasoningEffort: "xhigh" });
     expect(claudeEffort.notes).toEqual([]);
+    const googleMember: AiConnectionPoolMember = {
+      id: "00000000-0000-4000-8000-000000000099",
+      binding: { mode: "delegated", provider: "google", method: "subscription",
+        connectionId: "10000000-0000-4000-8000-000000000099", grantId: "20000000-0000-4000-8000-000000000099" },
+      profile: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon" },
+    };
+    const google = poolMemberRuntimeConfig(googleMember, "paperclip_runner", { model: "claude-sonnet-5", modelReasoningEffort: "high" });
+    expect(google.config).toEqual({ provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon" });
+    expect(google.notes).toHaveLength(2);
+    expect(() => poolMemberRuntimeConfig({ ...googleMember, profile: { provider: "acpx", acpxAgent: "claude", model: "gemini-4-neon" } }, "paperclip_runner"))
+      .toThrow("Pool member harness does not match its account");
     const overrides = applyAiConnectionRouterTaskSettings({ model: "claude-sonnet-5", effort: "invalid", cwd: "/fixture" }, changed);
     const native = resolvePaperclipRunnerNativeProviderInput({ backend: "codex_app_server", adapterConfig: projectPaperclipRunnerTaskConfig("codex_app_server", changed.runtimeConfig, overrides) });
     expect(native).toMatchObject({ provider: "codex", model: "gpt-5.6-sol", codexReasoningEffort: "high" });
