@@ -201,5 +201,22 @@ export function compactToolInputSchema(schema: Json): Json {
       result[key] = compactToolInputSchema(value);
     }
   }
+  // Ensure Vertex/Gemini functionDeclaration schemas always carry an explicit `type`.
+  if (result.type === undefined && !result.anyOf && !result.oneOf && !result.allOf && !result.$ref) {
+    if (Array.isArray(result.enum) && result.enum.length > 0) {
+      const types = new Set(result.enum.map((v) => v === null ? "null" : Array.isArray(v) ? "array" : typeof v));
+      if (types.size === 1) result.type = [...types][0]!;
+      else if (types.has("string")) {
+        result.type = "string";
+        result.enum = result.enum.map((v) => v === null ? null : String(v)).filter((v) => v !== null);
+      }
+    } else if (result.const !== undefined) {
+      result.type = result.const === null ? "null" : Array.isArray(result.const) ? "array" : typeof result.const;
+    } else if (result.properties !== undefined) {
+      result.type = "object";
+    } else if (result.items !== undefined) {
+      result.type = "array";
+    }
+  }
   return result;
 }
