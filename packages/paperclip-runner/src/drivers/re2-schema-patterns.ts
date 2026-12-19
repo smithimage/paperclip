@@ -183,14 +183,12 @@ export function compactToolInputSchema(schema: Json): Json {
   if (Array.isArray(schema)) return schema.map(compactToolInputSchema);
   if (schema === null || typeof schema !== "object") return schema;
   const record = schema as Record<string, Json>;
-  const hasStringEnumOrConst =
-    (Array.isArray(record.enum) && record.enum.length > 0 && record.enum.every((value) => typeof value === "string")) ||
-    typeof record.const === "string";
   const result: Record<string, Json> = {};
   for (const [key, value] of Object.entries(record)) {
     if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
     if (key === "additionalProperties" && typeof value === "boolean") continue;
-    if (key === "type" && value === "string" && hasStringEnumOrConst) continue;
+    // Keep "type": "string" even when enum/const is present: Vertex/Gemini rejects
+    // functionDeclaration parameter schemas that omit `type`.
     if (LITERAL_DATA_SCHEMA_KEYWORDS.has(key)) {
       result[key] = structuredClone(value);
     } else if ((key === "patternProperties" || SCHEMA_MAP_KEYWORDS.has(key)) && value !== null && typeof value === "object" && !Array.isArray(value)) {
