@@ -207,7 +207,16 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     if (row.status === "succeeded") break;
     const failure = readProviderFailure(row.providerFailure);
     // A newer billing refusal supersedes an older estimate or reported reset.
-    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
+    if (!latest && isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) {
+      latest = {
+        resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS,
+        resetReported: false,
+        category: "quota_exhausted",
+        sourceRunId: row.id,
+        grantId: recordedGrantId(row.contextSnapshot),
+      };
+      break;
+    }
     let recorded = limitEvidence(failure, row.observedAt, row.id);
     if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
       const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
