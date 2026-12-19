@@ -201,6 +201,23 @@ export function compactToolInputSchema(schema: Json): Json {
       result[key] = compactToolInputSchema(value);
     }
   }
+  // Normalize nullable union types (e.g. ["string", "null"]) and mixed null enums
+  // for Vertex/Gemini functionDeclaration compatibility.
+  if (Array.isArray(result.type)) {
+    const nonNullTypes = result.type.filter((t) => t !== "null");
+    if (nonNullTypes.length === 1 && typeof nonNullTypes[0] === "string") {
+      const hadNull = nonNullTypes.length < result.type.length;
+      result.type = nonNullTypes[0];
+      if (hadNull) result.nullable = true;
+    }
+  }
+  if (Array.isArray(result.enum) && result.enum.some((v) => v === null)) {
+    const nonNullEnum = result.enum.filter((v) => v !== null);
+    if (nonNullEnum.length > 0) {
+      result.enum = nonNullEnum;
+      result.nullable = true;
+    }
+  }
   // Ensure Vertex/Gemini functionDeclaration schemas always carry an explicit `type`.
   if (result.type === undefined && !result.anyOf && !result.oneOf && !result.allOf && !result.$ref) {
     if (Array.isArray(result.enum) && result.enum.length > 0) {
